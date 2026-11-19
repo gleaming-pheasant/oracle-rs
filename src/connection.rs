@@ -3169,7 +3169,7 @@ impl Connection {
                     }
                     OracleType::Raw | OracleType::LongRaw => {
                         // RAW/LONG RAW types - return as bytes
-                        Ok(Value::Bytes(bytes.to_vec()))
+                        Ok(Value::Bytes(bytes))
                     }
                     OracleType::Date => {
                         // Oracle DATE format - 7 bytes

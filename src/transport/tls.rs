@@ -286,8 +286,8 @@ fn load_private_key_from_file(path: &str) -> Result<PrivateKeyDer<'static>> {
     let mut reader = BufReader::new(file);
 
     private_key(&mut reader)
-        .map_err(|e| Error::Internal(format!("Failed to parse key file {}: {}", path, e)))?
-        .ok_or_else(|| Error::Internal(format!("No private key found in {}", path)))
+        .map_err(|e| Error::Internal(format!("Failed to parse key file {path}: {e}")))?
+        .ok_or_else(|| Error::Internal(format!("No private key found in {path}")))
 }
 
 /// Load certificates from an Oracle wallet directory
@@ -297,7 +297,7 @@ fn load_certs_from_wallet(wallet_path: &str) -> Result<Vec<CertificateDer<'stati
     // Try ewallet.pem first (thin client format)
     let pem_path = path.join("ewallet.pem");
     if pem_path.exists() {
-        return load_certs_from_file(pem_path.to_str().unwrap());
+        return load_certs_from_file(&pem_path.to_string_lossy());
     }
 
     // Try cwallet.sso (auto-login wallet)
@@ -430,6 +430,7 @@ impl std::str::FromStr for Protocol {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

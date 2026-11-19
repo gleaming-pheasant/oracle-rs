@@ -305,6 +305,7 @@ pub fn generate_session_key_part(length: usize) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -423,15 +424,15 @@ mod tests {
         assert!(decrypt_cbc_192(&bad_key, &[0u8; 16]).is_err());
     }
 
-    /// Test that our 12c password hash matches Python oracledb output exactly
-    /// For 12c, the password hash is:
-    ///   password_key = PBKDF2(password, verifier_data + "AUTH_PBKDF2_SPEEDY_KEY", 64, iterations)
-    ///   password_hash = SHA512(password_key || verifier_data)[:32]
-    ///
-    /// These values were verified against Python oracledb with:
-    /// password = b"testpass"
-    /// verifier_data = bytes.fromhex("274824CFDDD22AF0B06FD1C86B3D4814")
-    /// iterations = 4096
+    // Test that our 12c password hash matches Python oracledb output exactly
+    // For 12c, the password hash is:
+    //   password_key = PBKDF2(password, verifier_data + "AUTH_PBKDF2_SPEEDY_KEY", 64, iterations)
+    //   password_hash = SHA512(password_key || verifier_data)[:32]
+    //
+    // These values were verified against Python oracledb with:
+    // password = b"testpass"
+    // verifier_data = bytes.fromhex("274824CFDDD22AF0B06FD1C86B3D4814")
+    // iterations = 4096
     #[test]
     fn test_12c_crypto_matches_python() {
         let password = b"testpass";

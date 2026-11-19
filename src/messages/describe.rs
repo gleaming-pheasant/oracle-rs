@@ -239,6 +239,7 @@ fn read_string(buf: &mut ReadBuffer) -> Result<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

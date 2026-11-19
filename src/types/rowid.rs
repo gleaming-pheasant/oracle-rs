@@ -206,6 +206,7 @@ fn decode_base64(chars: &[u8]) -> Result<u64> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

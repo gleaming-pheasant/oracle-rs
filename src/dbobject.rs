@@ -299,7 +299,9 @@ impl From<Vec<u8>> for Value {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use core::f64;
+
+use super::*;
 
     #[test]
     fn test_object_type_creation() {
@@ -381,7 +383,7 @@ mod tests {
     #[test]
     fn test_value_from_conversions() {
         assert!(matches!(Value::from(42i64), Value::Integer(42)));
-        assert!(matches!(Value::from(3.14f64), Value::Float(_)));
+        assert!(matches!(Value::from(f64::consts::PI), Value::Float(_)));
         assert!(matches!(Value::from("test"), Value::String(_)));
         assert!(matches!(Value::from(true), Value::Boolean(true)));
     }

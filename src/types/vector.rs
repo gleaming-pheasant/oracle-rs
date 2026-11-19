@@ -424,6 +424,7 @@ impl From<&[f64]> for OracleVector {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

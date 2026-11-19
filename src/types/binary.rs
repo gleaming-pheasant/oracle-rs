@@ -138,11 +138,13 @@ pub fn encode_binary_double(value: f64) -> [u8; 8] {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use core::{f32, f64};
+
+use super::*;
 
     #[test]
     fn test_binary_float_positive() {
-        let value = 3.14_f32;
+        let value = f32::consts::PI;
         let encoded = encode_binary_float(value);
         let decoded = decode_binary_float(&encoded);
         assert!((decoded - value).abs() < 0.0001);
@@ -150,7 +152,7 @@ mod tests {
 
     #[test]
     fn test_binary_float_negative() {
-        let value = -3.14_f32;
+        let value = -f32::consts::PI;
         let encoded = encode_binary_float(value);
         let decoded = decode_binary_float(&encoded);
         assert!((decoded - value).abs() < 0.0001);
@@ -174,18 +176,18 @@ mod tests {
 
     #[test]
     fn test_binary_double_positive() {
-        let value = 3.141592653589793_f64;
+        let value = f64::consts::PI;
         let encoded = encode_binary_double(value);
         let decoded = decode_binary_double(&encoded);
-        assert!((decoded - value).abs() < 0.00000001);
+        assert!((decoded - value).abs() < 0.0000_0001);
     }
 
     #[test]
     fn test_binary_double_negative() {
-        let value = -3.141592653589793_f64;
+        let value = -f64::consts::PI;
         let encoded = encode_binary_double(value);
         let decoded = decode_binary_double(&encoded);
-        assert!((decoded - value).abs() < 0.00000001);
+        assert!((decoded - value).abs() < 0.0000_0001);
     }
 
     #[test]
@@ -213,9 +215,7 @@ mod tests {
             if value.is_finite() {
                 assert!(
                     (decoded - value).abs() < value.abs() * 0.0001 || (decoded - value).abs() < 0.0001,
-                    "Roundtrip failed for {}: got {}",
-                    value,
-                    decoded
+                    "Roundtrip failed for {value}: got {decoded}"
                 );
             }
         }
@@ -229,11 +229,9 @@ mod tests {
             let decoded = decode_binary_double(&encoded);
             if value.is_finite() {
                 assert!(
-                    (decoded - value).abs() < value.abs() * 0.00000001
-                        || (decoded - value).abs() < 0.00000001,
-                    "Roundtrip failed for {}: got {}",
-                    value,
-                    decoded
+                    (decoded - value).abs() < value.abs() * 0.0000_0001
+                        || (decoded - value).abs() < 0.0000_0001,
+                    "Roundtrip failed for {value}: got {decoded}"
                 );
             }
         }

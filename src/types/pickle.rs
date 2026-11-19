@@ -426,6 +426,7 @@ fn encode_value(buf: &mut WriteBuffer, value: &Value, oracle_type: OracleType) -
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

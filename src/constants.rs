@@ -957,6 +957,7 @@ pub mod error_code {
 pub const PACKET_HEADER_SIZE: usize = 8;
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

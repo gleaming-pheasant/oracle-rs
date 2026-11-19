@@ -562,6 +562,7 @@ impl From<&[u8]> for ReadBuffer {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

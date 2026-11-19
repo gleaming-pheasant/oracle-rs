@@ -130,6 +130,7 @@ impl RedirectMessage {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::constants::PACKET_HEADER_SIZE;

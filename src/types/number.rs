@@ -8,6 +8,8 @@
 //! For negative numbers: exponent byte is inverted, mantissa bytes are 101 - value,
 //!                       and a trailing 102 byte is added (if not at max digits)
 
+use std::str;
+
 use crate::error::{Error, Result};
 
 /// Maximum number of digits in an Oracle NUMBER
@@ -291,8 +293,7 @@ pub fn encode_oracle_number(value: &str) -> Result<Vec<u8>> {
             ));
         }
 
-        let exp: i32 = std::str::from_utf8(&bytes[exp_start..pos])
-            .unwrap()
+        let exp: i32 = unsafe { str::from_utf8_unchecked(&bytes[exp_start..pos]) }
             .parse()
             .map_err(|_| Error::DataConversionError("Invalid exponent".to_string()))?;
 
@@ -372,8 +373,11 @@ pub fn encode_oracle_number(value: &str) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::*;
+    use core::f64;
+
+use super::*;
 
     #[test]
     fn test_decode_zero() {
@@ -470,9 +474,9 @@ mod tests {
 
     #[test]
     fn test_oracle_number_to_f64() {
-        let num = OracleNumber::new("3.14");
+        let num = OracleNumber::new("69.420");
         let f = num.to_f64().unwrap();
-        assert!((f - 3.14).abs() < 0.001);
+        assert!((f - 69.420).abs() < 0.001);
     }
 
     // =========================================================================

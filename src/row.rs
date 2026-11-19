@@ -747,7 +747,10 @@ pub fn parse_row_header(buf: &mut ReadBuffer) -> Result<Option<Vec<u8>>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use std::f64;
+
     use super::*;
     use crate::buffer::ReadBuffer;
 
@@ -777,8 +780,8 @@ mod tests {
 
     #[test]
     fn test_value_float() {
-        let v = Value::Float(3.14);
-        assert!((v.as_f64().unwrap() - 3.14).abs() < 0.001);
+        let v = Value::Float(f64::consts::PI);
+        assert!((v.as_f64().unwrap() - f64::consts::PI).abs() < 0.001);
         assert_eq!(v.as_i64(), Some(3));
     }
 
@@ -893,7 +896,7 @@ mod tests {
         let mut decoder = RowDataDecoder::new(&columns);
 
         // Bit vector: 0b00000010 means column 0 is NOT duplicate (bit=1), column 1 IS duplicate (bit=0)
-        decoder.set_bit_vector(vec![0b00000001]);
+        decoder.set_bit_vector(vec![0b0000_0001]);
 
         assert!(!decoder.is_duplicate(0)); // bit is 1, not duplicate
         assert!(decoder.is_duplicate(1)); // bit is 0, is duplicate
@@ -903,7 +906,7 @@ mod tests {
     fn test_value_display() {
         assert_eq!(format!("{}", Value::Null), "NULL");
         assert_eq!(format!("{}", Value::Integer(42)), "42");
-        assert_eq!(format!("{}", Value::Float(3.14)), "3.14");
+        assert_eq!(format!("{}", Value::Float(12.69)), "12.69");
         assert_eq!(format!("{}", Value::String("test".into())), "test");
         assert_eq!(format!("{}", Value::Boolean(true)), "true");
         assert_eq!(format!("{}", Value::Bytes(vec![1, 2, 3])), "<3 bytes>");
@@ -933,13 +936,13 @@ mod tests {
         let decoder = RowDataDecoder::new(&columns);
 
         // Encoded 3.14159 in Oracle format
-        let encoded = crate::types::encode_binary_double(3.14159f64);
+        let encoded = crate::types::encode_binary_double(f64::consts::PI);
         let mut data = vec![8u8]; // length
         data.extend_from_slice(&encoded);
 
         let mut buf = ReadBuffer::new(bytes::Bytes::from(data));
         let value = decoder.decode_column_value(&mut buf, &columns[0]).unwrap();
 
-        assert!((value.as_f64().unwrap() - 3.14159).abs() < 0.00001);
+        assert!((value.as_f64().unwrap() - f64::consts::PI).abs() < 0.00001);
     }
 }

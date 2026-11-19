@@ -194,6 +194,7 @@ impl Default for ProtocolMessage {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

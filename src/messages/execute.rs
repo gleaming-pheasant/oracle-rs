@@ -1126,6 +1126,7 @@ impl<'a> ExecuteMessage<'a> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
