@@ -12,9 +12,9 @@
 //!
 //! // Create a batch for inserting multiple rows
 //! let batch = BatchBuilder::new("INSERT INTO users (id, name) VALUES (:1, :2)")
-//!     .add_row(vec![Value::Integer(1), Value::String("Alice".to_string())])
-//!     .add_row(vec![Value::Integer(2), Value::String("Bob".to_string())])
-//!     .add_row(vec![Value::Integer(3), Value::String("Charlie".to_string())])
+//!     .add_row(vec![Value::Integer(1), Value::from("Alice")])
+//!     .add_row(vec![Value::Integer(2), Value::from("Bob")])
+//!     .add_row(vec![Value::Integer(3), Value::from("Charlie")])
 //!     .build();
 //!
 //! let result = conn.execute_batch(&batch).await?;
@@ -296,8 +296,8 @@ mod tests {
     #[test]
     fn test_batch_builder() {
         let batch = BatchBuilder::new("INSERT INTO t (a, b) VALUES (:1, :2)")
-            .add_row(vec![Value::Integer(1), Value::String("a".to_string())])
-            .add_row(vec![Value::Integer(2), Value::String("b".to_string())])
+            .add_row(vec![Value::Integer(1), Value::from("a")])
+            .add_row(vec![Value::Integer(2), Value::from("b")])
             .build();
 
         assert_eq!(batch.row_count(), 2);

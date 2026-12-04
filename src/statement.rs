@@ -82,7 +82,7 @@ impl BindInfo {
 /// let out_param = BindParam::output(OracleType::Varchar, 100);
 ///
 /// // IN OUT parameter
-/// let inout_param = BindParam::input_output(Value::String("hello".into()), 100);
+/// let inout_param = BindParam::input_output(Value::String("hello".into().into()), 100);
 ///
 /// // Execute PL/SQL
 /// let results = conn.execute_plsql(
@@ -141,14 +141,14 @@ impl BindParam {
         use crate::dbobject::DbObject;
         // Create a placeholder collection with the type info
         let mut placeholder = DbObject::collection(&obj_type.full_name());
-        placeholder.set("_type_schema", Value::String(obj_type.schema.clone()));
-        placeholder.set("_type_name", Value::String(obj_type.name.clone()));
+        placeholder.set("_type_schema", Value::String(obj_type.schema.clone().into()));
+        placeholder.set("_type_name", Value::String(obj_type.name.clone().into()));
         if let Some(elem_type) = obj_type.element_type {
             placeholder.set("_element_type", Value::Integer(elem_type as i64));
         }
         // Store the type OID for bind metadata
         if let Some(ref oid) = obj_type.oid {
-            placeholder.set("_type_oid", Value::Bytes(oid.clone()));
+            placeholder.set("_type_oid", Value::Bytes(oid.clone().into()));
         }
         Self {
             value: Some(Value::Collection(placeholder)),
@@ -182,8 +182,8 @@ impl BindParam {
         // Copy elements
         coll.elements = collection.elements;
         // Add type metadata
-        coll.set("_type_schema", Value::String(obj_type.schema.clone()));
-        coll.set("_type_name", Value::String(obj_type.name.clone()));
+        coll.set("_type_schema", Value::String(obj_type.schema.clone().into()));
+        coll.set("_type_name", Value::String(obj_type.name.clone().into()));
         if let Some(elem_type) = obj_type.element_type {
             coll.set("_element_type", Value::Integer(elem_type as i64));
         }
@@ -198,7 +198,7 @@ impl BindParam {
         }
         // Store the type OID for TOID construction
         if let Some(ref oid) = obj_type.oid {
-            coll.set("_type_oid", Value::Bytes(oid.clone()));
+            coll.set("_type_oid", Value::Bytes(oid.clone().into()));
         }
         Self {
             value: Some(Value::Collection(coll)),
@@ -229,7 +229,7 @@ impl BindParam {
         // Create an appropriate placeholder based on the oracle type
         match self.oracle_type {
             OracleType::Varchar | OracleType::Char | OracleType::Long => {
-                Value::String(String::new())
+                Value::String(String::new().into())
             }
             OracleType::Number | OracleType::BinaryInteger => Value::Integer(0),
             OracleType::BinaryDouble | OracleType::BinaryFloat => Value::Float(0.0),
@@ -237,7 +237,7 @@ impl BindParam {
             OracleType::Timestamp | OracleType::TimestampTz | OracleType::TimestampLtz => {
                 Value::Null
             }
-            OracleType::Raw | OracleType::LongRaw => Value::Bytes(Vec::new()),
+            OracleType::Raw | OracleType::LongRaw => Value::Bytes(bytes::Bytes::new()),
             OracleType::Clob | OracleType::Blob => Value::Null,
             OracleType::Cursor => Value::Cursor(RefCursor::new(0, vec![])),
             OracleType::Boolean => Value::Boolean(false),
@@ -293,13 +293,13 @@ impl From<f64> for BindParam {
 
 impl From<&str> for BindParam {
     fn from(v: &str) -> Self {
-        BindParam::input(Value::String(v.to_string()))
+        BindParam::input(Value::String(v.to_string().into()))
     }
 }
 
 impl From<String> for BindParam {
     fn from(v: String) -> Self {
-        BindParam::input(Value::String(v))
+        BindParam::input(Value::String(v.into()))
     }
 }
 

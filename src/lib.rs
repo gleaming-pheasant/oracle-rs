@@ -212,17 +212,20 @@ pub mod error;
 pub mod implicit;
 pub mod messages;
 pub mod packet;
+mod protocol;
 pub mod row;
+pub mod secret;
 pub mod statement;
 pub mod statement_cache;
 pub mod transport;
 pub mod types;
+pub mod value;
 
 // Re-export commonly used types
 pub use batch::{BatchBinds, BatchBuilder, BatchError, BatchOptions, BatchResult};
 pub use capabilities::Capabilities;
 pub use config::{Config, TlsMode};
-pub use connection::{Connection, ConnectionState, PlsqlResult, QueryOptions, QueryResult, ServerInfo};
+pub use connection::{Connection, ConnectionState, Params, PlsqlResult, QueryOptions, QueryResult, ServerInfo};
 pub use transport::{Protocol, TlsConfig};
 pub use constants::FetchOrientation;
 pub use cursor::{ScrollableCursor, ScrollableCursorOptions, ScrollMode, ScrollResult};
@@ -230,12 +233,15 @@ pub use dbobject::{CollectionType, DbObject, DbObjectAttr, DbObjectType};
 pub use drcp::{DrcpOptions, DrcpSession, ReleaseMode, SessionPurity};
 pub use error::{Error, Result};
 pub use implicit::{ImplicitResult, ImplicitResults};
-pub use row::{Row, Value, RowDataDecoder};
+pub use row::{Row, RowIndex};
+pub use secret::Password;
+pub use value::{BindValue, FromSql, ToSql, Value};
 pub use statement::{Statement, StatementType, ColumnInfo, BindInfo, BindParam};
 pub use statement_cache::StatementCache;
 pub use constants::{BindDirection, OracleType};
 pub use types::{
-    LobData, LobLocator, LobValue, OracleVector, OsonDecoder, OsonEncoder, RefCursor,
+    LobData, LobLocator, LobValue, OracleDate, OracleNumber, OracleString, OracleTimestamp,
+    OracleVector, RowId, OsonDecoder, OsonEncoder, RefCursor,
     SparseVector, VectorData, VectorFormat,
 };
 

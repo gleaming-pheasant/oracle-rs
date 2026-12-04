@@ -167,7 +167,7 @@ mod tests {
             ColumnInfo::new("NAME", OracleType::Varchar),
         ];
         let rows = vec![
-            Row::new(vec![Value::Integer(1), Value::String("Alice".to_string())]),
+            Row::new(vec![Value::Integer(1), Value::from("Alice")]),
         ];
         let result = ImplicitResult::new(1, columns, rows);
 

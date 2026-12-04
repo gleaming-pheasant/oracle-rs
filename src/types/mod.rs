@@ -12,6 +12,7 @@ mod oson;
 mod vector;
 mod cursor;
 mod pickle;
+mod string;
 
 pub use number::{decode_oracle_number, encode_oracle_number, OracleNumber};
 pub use date::{
@@ -30,3 +31,4 @@ pub use vector::{
 };
 pub use cursor::RefCursor;
 pub use pickle::{decode_collection, encode_collection};
+pub use string::OracleString;

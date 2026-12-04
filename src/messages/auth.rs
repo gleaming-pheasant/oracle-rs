@@ -23,6 +23,7 @@ use crate::crypto::{
 };
 use crate::error::{Error, Result};
 use crate::packet::PacketHeader;
+use zeroize::Zeroizing;
 
 /// Session data received from server during authentication
 #[derive(Debug, Default)]
@@ -81,8 +82,8 @@ impl SessionData {
 pub struct AuthMessage {
     /// Username
     username: String,
-    /// Password (cleared after use)
-    password: Vec<u8>,
+    /// Password (wiped from memory on drop)
+    password: Zeroizing<Vec<u8>>,
     /// Current authentication phase
     phase: AuthPhase,
     /// Authentication mode flags
@@ -91,8 +92,8 @@ pub struct AuthMessage {
     session_data: SessionData,
     /// Verifier type (11g or 12c)
     verifier_type: u32,
-    /// Combo key for encryption (derived from session keys)
-    combo_key: Option<Vec<u8>>,
+    /// Combo key for encryption (derived from session keys, wiped on drop)
+    combo_key: Option<Zeroizing<Vec<u8>>>,
     /// Client session key (generated)
     client_session_key: Option<Vec<u8>>,
     /// Terminal name
@@ -133,7 +134,7 @@ impl AuthMessage {
     ) -> Self {
         Self {
             username: username.to_uppercase(),
-            password: password.to_vec(),
+            password: Zeroizing::new(password.to_vec()),
             phase: AuthPhase::One,
             auth_mode: auth_mode::LOGON,
             session_data: SessionData::default(),
@@ -186,7 +187,7 @@ impl AuthMessage {
 
     /// Get the combo key (for subsequent encryption)
     pub fn combo_key(&self) -> Option<&[u8]> {
-        self.combo_key.as_deref()
+        self.combo_key.as_ref().map(|k| k.as_slice())
     }
 
     /// Build the authentication request packet for the current phase
@@ -551,7 +552,7 @@ impl AuthMessage {
             &session_key_part_b,
             &csk_salt_bytes,
             sder_count,
-        ));
+        )?);
 
         Ok(())
     }
@@ -575,7 +576,7 @@ impl AuthMessage {
         self.combo_key = Some(generate_11g_combo_key(
             &session_key_part_a,
             &session_key_part_b,
-        ));
+        )?);
 
         Ok(())
     }
@@ -585,9 +586,12 @@ impl AuthMessage {
         let combo_key = self.combo_key.as_ref()
             .ok_or_else(|| Error::Protocol("Combo key not generated".to_string()))?;
 
-        // Add random salt to password
+        // Add random salt to password. Pre-size the buffer so that it never
+        // reallocates (which would leave an unwiped copy of the password).
         let salt = generate_salt();
-        let mut password_with_salt = salt.to_vec();
+        let mut password_with_salt =
+            Zeroizing::new(Vec::with_capacity(salt.len() + self.password.len()));
+        password_with_salt.extend_from_slice(&salt);
         password_with_salt.extend_from_slice(&self.password);
 
         // Encrypt based on verifier type (uses PKCS7 padding)
@@ -619,17 +623,22 @@ impl AuthMessage {
             .ok_or_else(|| Error::AuthenticationFailed("Missing iterations".to_string()))?;
 
         // Create salt for password key derivation
-        let mut salt = vfr_bytes.clone();
+        let mut salt = vfr_bytes;
         salt.extend_from_slice(b"AUTH_PBKDF2_SPEEDY_KEY");
         let password_key = pbkdf2_derive(&self.password, &salt, iterations, 64);
 
         // Encrypt salt + password_key with combo key (uses PKCS7 padding)
         let random_salt = generate_salt();
-        let mut speedy_data = random_salt.to_vec();
+        let mut speedy_data =
+            Zeroizing::new(Vec::with_capacity(random_salt.len() + password_key.len()));
+        speedy_data.extend_from_slice(&random_salt);
         speedy_data.extend_from_slice(&password_key);
 
         let encrypted = encrypt_cbc_256_pkcs7(combo_key, &speedy_data)?;
-        Ok(Some(hex::encode_upper(&encrypted[..80])))
+        let speedy = encrypted
+            .get(..80)
+            .ok_or_else(|| Error::Protocol("speedy key too short".to_string()))?;
+        Ok(Some(hex::encode_upper(speedy)))
     }
 
     /// Verify server response after phase two
@@ -661,9 +670,14 @@ impl AuthMessage {
 
     /// Get timezone alter session statement
     fn get_alter_timezone_statement(&self) -> String {
-        // Try to get timezone from environment or use local time
+        // Try to get timezone from environment or use local time. The value is
+        // spliced into SQL, so only accept characters that can appear in a
+        // time zone name or offset (prevents SQL injection via the environment).
         if let Ok(tz) = std::env::var("ORA_SDTZ") {
-            return format!("ALTER SESSION SET TIME_ZONE='{}'\x00", tz);
+            if is_valid_time_zone(&tz) {
+                return format!("ALTER SESSION SET TIME_ZONE='{tz}'\x00");
+            }
+            tracing::warn!("ignoring ORA_SDTZ: not a valid time zone name or offset");
         }
 
         // Use local timezone offset
@@ -681,17 +695,21 @@ impl AuthMessage {
         )
     }
 
-    /// Clear sensitive data
+    /// Wipe the password and derived keys now, rather than waiting for drop.
     pub fn clear_password(&mut self) {
-        self.password.fill(0);
-        self.password.clear();
+        // Assigning drops the old buffers, which zeroizes them.
+        self.password = Zeroizing::new(Vec::new());
+        self.combo_key = None;
     }
 }
 
-impl Drop for AuthMessage {
-    fn drop(&mut self) {
-        self.clear_password();
-    }
+/// Accepts region names such as `Europe/London` or `UTC`, and offsets such as `+01:00`.
+fn is_valid_time_zone(tz: &str) -> bool {
+    !tz.is_empty()
+        && tz.len() <= 64
+        && tz
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '+' | '-' | ':'))
 }
 
 #[cfg(test)]
@@ -749,6 +767,14 @@ mod tests {
 
         msg.clear_password();
         assert!(msg.password.is_empty());
+    }
+
+    #[test]
+    fn test_time_zone_validation() {
+        assert!(is_valid_time_zone("Europe/London"));
+        assert!(is_valid_time_zone("+05:30"));
+        assert!(!is_valid_time_zone("UTC'; DROP TABLE x; --"));
+        assert!(!is_valid_time_zone(""));
     }
 
     #[test]

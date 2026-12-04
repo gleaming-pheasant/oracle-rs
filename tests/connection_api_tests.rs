@@ -54,8 +54,8 @@ mod query_result_tests {
         ];
 
         let rows = vec![
-            Row::new(vec![Value::Integer(1), Value::String("Alice".to_string())]),
-            Row::new(vec![Value::Integer(2), Value::String("Bob".to_string())]),
+            Row::new(vec![Value::Integer(1), Value::from("Alice")]),
+            Row::new(vec![Value::Integer(2), Value::from("Bob")]),
         ];
 
         let result = QueryResult {
@@ -182,7 +182,7 @@ mod row_tests {
     fn test_row_value_access() {
         let row = Row::new(vec![
             Value::Integer(42),
-            Value::String("test".to_string()),
+            Value::from("test"),
             Value::Null,
         ]);
 
@@ -193,7 +193,7 @@ mod row_tests {
     #[test]
     fn test_row_with_column_names() {
         let row = Row::with_names(
-            vec![Value::Integer(1), Value::String("Alice".to_string())],
+            vec![Value::Integer(1), Value::from("Alice")],
             vec!["ID".to_string(), "NAME".to_string()],
         );
 
@@ -226,7 +226,7 @@ mod value_tests {
     #[test]
     fn test_value_types() {
         let null = Value::Null;
-        let string = Value::String("hello".to_string());
+        let string = Value::from("hello");
         let integer = Value::Integer(42);
         let float = Value::Float(3.14);
         let boolean = Value::Boolean(true);
@@ -243,7 +243,7 @@ mod value_tests {
     #[test]
     fn test_value_display() {
         assert_eq!(format!("{}", Value::Null), "NULL");
-        assert_eq!(format!("{}", Value::String("test".to_string())), "test");
+        assert_eq!(format!("{}", Value::from("test")), "test");
         assert_eq!(format!("{}", Value::Integer(42)), "42");
         assert_eq!(format!("{}", Value::Boolean(true)), "true");
     }
@@ -252,7 +252,7 @@ mod value_tests {
     fn test_value_is_null() {
         assert!(Value::Null.is_null());
         assert!(!Value::Integer(0).is_null());
-        assert!(!Value::String("".to_string()).is_null());
+        assert!(!Value::from("").is_null());
     }
 }
 

@@ -8,11 +8,13 @@
 //! And TNS-style connect descriptors.
 
 use std::fmt;
-use std::str::FromStr;
 use std::time::Duration;
+
+mod ezconnect;
 
 use crate::constants::charset;
 use crate::error::{Error, Result};
+use crate::secret::Password;
 use crate::transport::TlsConfig;
 
 /// Default Oracle port
@@ -116,8 +118,8 @@ pub struct Config {
     pub service: ServiceMethod,
     /// Username for authentication
     pub username: String,
-    /// Password for authentication (stored temporarily)
-    password: String,
+    /// Password for authentication (zeroized on drop, redacted in `Debug`)
+    password: Password,
     /// TLS mode
     pub tls_mode: TlsMode,
     /// TLS configuration (certificates, wallet, etc.)
@@ -141,7 +143,7 @@ impl Config {
         port: u16,
         service_name: impl Into<String>,
         username: impl Into<String>,
-        password: impl Into<String>,
+        password: impl Into<Password>,
     ) -> Self {
         Self {
             host: host.into(),
@@ -165,7 +167,7 @@ impl Config {
         port: u16,
         sid: impl Into<String>,
         username: impl Into<String>,
-        password: impl Into<String>,
+        password: impl Into<Password>,
     ) -> Self {
         Self {
             host: host.into(),
@@ -325,13 +327,54 @@ impl Config {
     }
 
     /// Get the password (for authentication)
-    pub(crate) fn password(&self) -> &str {
+    pub(crate) fn password(&self) -> &Password {
         &self.password
     }
 
+    /// Remove the password from this configuration, leaving it empty.
+    ///
+    /// The connection does this once authentication is done, so the secret does
+    /// not stay in memory for the lifetime of the connection.
+    pub(crate) fn take_password(&mut self) -> Password {
+        std::mem::take(&mut self.password)
+    }
+
     /// Set the password
-    pub fn set_password(&mut self, password: impl Into<String>) {
+    pub fn set_password(&mut self, password: impl Into<Password>) {
         self.password = password.into();
+    }
+
+    /// Check that values which are embedded in the TNS connect descriptor cannot
+    /// alter its structure.
+    ///
+    /// The descriptor is a parenthesised `KEY=VALUE` language, so a host or
+    /// service name containing `(`, `)` or `=` could inject extra clauses
+    /// (for example a different `ADDRESS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConnectionString`] if a value contains a
+    /// descriptor metacharacter or a control character.
+    pub fn validate(&self) -> Result<()> {
+        fn check(what: &str, value: &str) -> Result<()> {
+            if value.is_empty() {
+                return Err(Error::InvalidConnectionString(format!("{what} is empty")));
+            }
+            if let Some(c) = value
+                .chars()
+                .find(|c| matches!(c, '(' | ')' | '=' | '\\' | '"' | '\'') || c.is_control())
+            {
+                return Err(Error::InvalidConnectionString(format!(
+                    "{what} contains the forbidden character {c:?}"
+                )));
+            }
+            Ok(())
+        }
+        check("host", &self.host)?;
+        match &self.service {
+            ServiceMethod::ServiceName(name) => check("service name", name),
+            ServiceMethod::Sid(sid) => check("SID", sid),
+        }
     }
 
     /// Set the username
@@ -343,7 +386,7 @@ impl Config {
     pub fn build_connect_string(&self) -> String {
         let mut parts = Vec::new();
 
-        // Address
+        // Address. Callers must have run `validate()`; see there for why.
         let protocol = match self.tls_mode {
             TlsMode::Disable => "TCP",
             TlsMode::Require => "TCPS",
@@ -376,7 +419,7 @@ impl Default for Config {
             port: DEFAULT_PORT,
             service: ServiceMethod::ServiceName("FREEPDB1".to_string()),
             username: String::new(),
-            password: String::new(),
+            password: Password::default(),
             tls_mode: TlsMode::Disable,
             tls_config: None,
             connect_timeout: Duration::from_secs(10),
@@ -385,105 +428,6 @@ impl Default for Config {
             ncharset_id: charset::UTF16,
             stmtcachesize: DEFAULT_STMTCACHESIZE,
         }
-    }
-}
-
-/// Parse an EZConnect-style connection string
-///
-/// Formats supported:
-/// - `host:port/service_name`
-/// - `host/service_name`
-/// - `host:port:sid`
-/// - `//host:port/service_name` (with optional leading slashes)
-impl FromStr for Config {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        let s = s.trim();
-
-        // Strip leading slashes if present
-        let s = s.trim_start_matches('/');
-
-        if s.is_empty() {
-            return Err(Error::InvalidConnectionString(
-                "empty connection string".to_string(),
-            ));
-        }
-
-        // Check for TNS descriptor format
-        if s.starts_with('(') {
-            return Err(Error::InvalidConnectionString(
-                "TNS descriptor format not yet supported, use EZConnect format".to_string(),
-            ));
-        }
-
-        // Parse EZConnect format
-        // Format: [//]host[:port][/service_name] or host:port:sid
-
-        let mut config = Config::default();
-
-        // Check for service_name format (contains /)
-        if let Some(slash_pos) = s.find('/') {
-            let host_port = &s[..slash_pos];
-            let service_name = &s[slash_pos + 1..];
-
-            if service_name.is_empty() {
-                return Err(Error::InvalidConnectionString(
-                    "missing service name after /".to_string(),
-                ));
-            }
-
-            config.service = ServiceMethod::ServiceName(service_name.to_string());
-
-            // Parse host:port
-            if let Some(colon_pos) = host_port.find(':') {
-                config.host = host_port[..colon_pos].to_string();
-                config.port = host_port[colon_pos + 1..]
-                    .parse()
-                    .map_err(|_| Error::InvalidConnectionString("invalid port number".to_string()))?;
-            } else {
-                config.host = host_port.to_string();
-                config.port = DEFAULT_PORT;
-            }
-        } else {
-            // Check for SID format (host:port:sid)
-            let parts: Vec<&str> = s.split(':').collect();
-
-            match parts.len() {
-                1 => {
-                    // Just host, use defaults
-                    config.host = parts[0].to_string();
-                }
-                2 => {
-                    // host:port
-                    config.host = parts[0].to_string();
-                    config.port = parts[1]
-                        .parse()
-                        .map_err(|_| Error::InvalidConnectionString("invalid port number".to_string()))?;
-                }
-                3 => {
-                    // host:port:sid
-                    config.host = parts[0].to_string();
-                    config.port = parts[1]
-                        .parse()
-                        .map_err(|_| Error::InvalidConnectionString("invalid port number".to_string()))?;
-                    config.service = ServiceMethod::Sid(parts[2].to_string());
-                }
-                _ => {
-                    return Err(Error::InvalidConnectionString(
-                        "too many colons in connection string".to_string(),
-                    ));
-                }
-            }
-        }
-
-        if config.host.is_empty() {
-            return Err(Error::InvalidConnectionString(
-                "missing host".to_string(),
-            ));
-        }
-
-        Ok(config)
     }
 }
 
@@ -592,6 +536,22 @@ mod tests {
 
         let config_sid = Config::with_sid("myhost", 1522, "ORCL", "user", "pass");
         assert_eq!(config_sid.to_string(), "myhost:1522:ORCL");
+    }
+
+    #[test]
+    fn test_debug_redacts_password() {
+        let config = Config::new("host", 1521, "svc", "user", "s3cret-pw");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("s3cret-pw"), "{debug}");
+    }
+
+    #[test]
+    fn test_validate_rejects_descriptor_injection() {
+        let config = Config::new("h)(ADDRESS=(HOST=evil)", 1521, "svc", "u", "p");
+        assert!(config.validate().is_err());
+        let config = Config::new("host", 1521, "svc)(SERVER=x", "u", "p");
+        assert!(config.validate().is_err());
+        assert!(Config::new("db.example.com", 1521, "FREEPDB1", "u", "p").validate().is_ok());
     }
 
     #[test]

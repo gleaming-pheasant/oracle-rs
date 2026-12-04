@@ -266,7 +266,7 @@ fn decode_value(buf: &mut ReadBuffer, oracle_type: OracleType) -> Result<Value> 
             let s = String::from_utf8(bytes).map_err(|e| {
                 Error::DataConversionError(format!("Invalid UTF-8: {}", e))
             })?;
-            Ok(Value::String(s))
+            Ok(Value::String(s.into()))
         }
         OracleType::Number => {
             let bytes = buf.read_bytes_vec(len)?;
@@ -295,7 +295,7 @@ fn decode_value(buf: &mut ReadBuffer, oracle_type: OracleType) -> Result<Value> 
         }
         OracleType::Raw => {
             let bytes = buf.read_bytes_vec(len)?;
-            Ok(Value::Bytes(bytes))
+            Ok(Value::Bytes(bytes.into()))
         }
         OracleType::BinaryDouble => {
             if len == 8 {
@@ -341,7 +341,7 @@ fn decode_value(buf: &mut ReadBuffer, oracle_type: OracleType) -> Result<Value> 
         _ => {
             // Unknown type - read as raw bytes
             let bytes = buf.read_bytes_vec(len)?;
-            Ok(Value::Bytes(bytes))
+            Ok(Value::Bytes(bytes.into()))
         }
     }
 }
@@ -475,8 +475,8 @@ mod tests {
         let obj_type = DbObjectType::collection("TEST", "STR_ARRAY", CollectionType::Varray, OracleType::Varchar);
 
         let mut obj = DbObject::collection("TEST.STR_ARRAY");
-        obj.append(Value::String("hello".to_string()));
-        obj.append(Value::String("world".to_string()));
+        obj.append(Value::String("hello".to_string().into()));
+        obj.append(Value::String("world".to_string().into()));
 
         let encoded = encode_collection(&obj, &obj_type).unwrap();
         let decoded = decode_collection(&obj_type, &encoded).unwrap();

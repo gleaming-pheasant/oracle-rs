@@ -3022,7 +3022,7 @@ mod plsql_tests {
         let result = conn.execute_plsql(
             "DECLARE v_result VARCHAR2(100); BEGIN v_result := :1 || ' World'; :2 := v_result; END;",
             &[
-                BindParam::input(Value::String("Hello".to_string())),
+                BindParam::input(Value::from("Hello")),
                 BindParam::output(OracleType::Varchar, 100),
             ]
         ).await;
@@ -4664,8 +4664,8 @@ mod collection_tests {
 
         // Create collection with values
         let mut coll = DbObject::collection("TEST_STRING_TABLE");
-        coll.append(oracle_rs::row::Value::String("Hello".to_string()));
-        coll.append(oracle_rs::row::Value::String("World".to_string()));
+        coll.append(oracle_rs::row::Value::from("Hello"));
+        coll.append(oracle_rs::row::Value::from("World"));
 
         // Execute the procedure
         let result = conn.execute_plsql(

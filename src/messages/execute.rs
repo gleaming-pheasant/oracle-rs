@@ -13,6 +13,7 @@ use crate::constants::{
 };
 use crate::error::Result;
 use crate::row::Value;
+use crate::value::BindValue;
 use crate::statement::Statement;
 
 /// Options for statement execution
@@ -132,7 +133,7 @@ pub struct ExecuteMessage<'a> {
     function_code: FunctionCode,
     /// Bind values for execution (multiple rows for batch execution)
     /// Each inner Vec represents one row of bind values
-    batch_bind_values: Vec<Vec<Value>>,
+    batch_bind_values: Vec<Vec<BindValue<'a>>>,
     /// Sequence number for TTC protocol
     sequence_number: u8,
     /// Skip writing RowData values (for PL/SQL pure OUT parameters)
@@ -199,12 +200,12 @@ impl<'a> ExecuteMessage<'a> {
     }
 
     /// Set bind values for execution (single row)
-    pub fn set_bind_values(&mut self, values: Vec<Value>) {
+    pub fn set_bind_values(&mut self, values: Vec<BindValue<'a>>) {
         self.batch_bind_values = vec![values];
     }
 
     /// Set bind values for batch execution (multiple rows)
-    pub fn set_batch_bind_values(&mut self, rows: Vec<Vec<Value>>) {
+    pub fn set_batch_bind_values(&mut self, rows: Vec<Vec<BindValue<'a>>>) {
         self.batch_bind_values = rows;
         // Update num_execs to match batch size
         if !self.batch_bind_values.is_empty() {
@@ -570,13 +571,18 @@ impl<'a> ExecuteMessage<'a> {
         let mut max_sizes: Vec<u32> = vec![0; num_params];
         for row in &self.batch_bind_values {
             for (col_idx, value) in row.iter().enumerate() {
-                let size = match value {
-                    Value::String(s) => s.len() as u32,
-                    Value::Bytes(b) => b.len() as u32,
-                    Value::Json(json) => serde_json::to_string(json).map(|s| s.len() as u32).unwrap_or(100),
-                    Value::Vector(vec) => (vec.dimensions() * 8) as u32, // Estimate: 8 bytes per dimension max
-                    _ => 0, // Fixed-size types don't need max calculation
+                let len = match value {
+                    BindValue::Str(s) => s.len(),
+                    BindValue::Bytes(b) => b.len(),
+                    BindValue::Value(v) => match &**v {
+                        Value::String(s) => s.len(),
+                        Value::Bytes(b) => b.len(),
+                        Value::Json(json) => serde_json::to_string(json).map_or(100, |s| s.len()),
+                        Value::Vector(vec) => vec.dimensions() * 8, // estimate: 8 bytes per dimension
+                        _ => 0, // fixed-size types
+                    },
                 };
+                let size = u32::try_from(len).unwrap_or(u32::MAX);
                 if size > max_sizes[col_idx] {
                     max_sizes[col_idx] = size;
                 }
@@ -624,7 +630,7 @@ impl<'a> ExecuteMessage<'a> {
             let is_object = oracle_type == OracleType::Object;
             if is_object {
                 // For collections/objects, try to extract the type OID from the value
-                let type_oid: Option<&[u8]> = if let Value::Collection(ref coll) = value {
+                let type_oid: Option<&[u8]> = if let Some(Value::Collection(coll)) = value.as_value() {
                     coll.get("_type_oid").and_then(|v| v.as_bytes())
                 } else {
                     None
@@ -677,11 +683,16 @@ impl<'a> ExecuteMessage<'a> {
     }
 
     /// Infer bind metadata from a value and max size
-    fn infer_bind_metadata(&self, value: &Value, max_size: u32) -> (OracleType, u32, u8, u64) {
+    fn infer_bind_metadata(&self, value: &BindValue<'_>, max_size: u32) -> (OracleType, u32, u8, u64) {
         use crate::types::LobValue;
 
         const LOB_PREFETCH_FLAG: u64 = 0x2000000;
 
+        let value = match value {
+            BindValue::Str(_) => return (OracleType::Varchar, max_size.max(1), 1, 0),
+            BindValue::Bytes(_) => return (OracleType::Raw, max_size.max(1), 0, 0),
+            BindValue::Value(v) => &**v,
+        };
         match value {
             Value::Null => (OracleType::Varchar, 1u32, 1u8, 0u64), // Use VARCHAR for NULL
             Value::Integer(_) => (OracleType::Number, 22, 0, 0),
@@ -735,9 +746,14 @@ impl<'a> ExecuteMessage<'a> {
     }
 
     /// Write a single bind value
-    fn write_bind_value(&self, buf: &mut WriteBuffer, value: &Value) -> Result<()> {
+    fn write_bind_value(&self, buf: &mut WriteBuffer, value: &BindValue<'_>) -> Result<()> {
         use crate::types::{encode_binary_double, encode_oracle_number};
 
+        let value = match value {
+            BindValue::Str(s) => return write_bind_bytes(buf, s.as_bytes()),
+            BindValue::Bytes(b) => return write_bind_bytes(buf, b),
+            BindValue::Value(v) => &**v,
+        };
         match value {
             Value::Null => {
                 buf.write_u8(0)?; // NULL indicator
@@ -760,31 +776,8 @@ impl<'a> ExecuteMessage<'a> {
                 buf.write_u8(encoded.len() as u8)?;
                 buf.write_bytes(&encoded)?;
             }
-            Value::String(s) => {
-                let bytes = s.as_bytes();
-                if bytes.is_empty() {
-                    buf.write_u8(0)?; // Empty string = NULL in Oracle
-                } else if bytes.len() <= 252 {
-                    buf.write_u8(bytes.len() as u8)?;
-                    buf.write_bytes(bytes)?;
-                } else {
-                    buf.write_u8(254)?; // Long form indicator
-                    buf.write_ub4(bytes.len() as u32)?;
-                    buf.write_bytes(bytes)?;
-                }
-            }
-            Value::Bytes(b) => {
-                if b.is_empty() {
-                    buf.write_u8(0)?;
-                } else if b.len() <= 252 {
-                    buf.write_u8(b.len() as u8)?;
-                    buf.write_bytes(b)?;
-                } else {
-                    buf.write_u8(254)?;
-                    buf.write_ub4(b.len() as u32)?;
-                    buf.write_bytes(b)?;
-                }
-            }
+            Value::String(s) => write_bind_bytes(buf, s.as_bytes())?,
+            Value::Bytes(b) => write_bind_bytes(buf, b)?,
             Value::Boolean(b) => {
                 // Oracle Boolean encoding: escape char + value
                 // false = 0x02 0x00, true = 0x02 0x01, null = 0xC0 0x01
@@ -1123,6 +1116,17 @@ impl<'a> ExecuteMessage<'a> {
     pub fn function_code(&self) -> FunctionCode {
         self.function_code
     }
+}
+
+/// Write text or binary bind data.
+///
+/// Values longer than 252 bytes must use the chunked long format
+/// (`0xFE`, then `ub4 length + data` chunks, then a zero-length chunk). Earlier
+/// versions wrote `0xFE, ub4 total length, data` with no terminator, which left
+/// the server waiting for more data and hung the connection.
+fn write_bind_bytes(buf: &mut WriteBuffer, bytes: &[u8]) -> Result<()> {
+    // An empty value is NULL in Oracle and is sent as a zero length.
+    buf.write_bytes_with_length(Some(bytes))
 }
 
 #[cfg(test)]

@@ -69,6 +69,9 @@ pkcs8 = { version = "0.10", features = ["encryption", "pem"] }
 # LRU statement cache
 indexmap = "2"
 
+# Wiping secrets (passwords, session keys) from memory
+zeroize = "1"
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 tokio-test = "0.4"

@@ -7,6 +7,7 @@ use bytes::Bytes;
 
 use crate::constants::length;
 use crate::error::{Error, Result};
+use crate::types::OracleString;
 
 /// A buffer for reading TNS protocol data
 #[derive(Debug)]
@@ -111,23 +112,48 @@ impl ReadBuffer {
     /// The first byte gives the length. If the length is TNS_LONG_LENGTH_INDICATOR (254),
     /// then chunks are read and concatenated until a chunk with length 0 is found.
     pub fn read_raw_bytes_chunked(&mut self) -> Result<Vec<u8>> {
+        self.read_raw_bytes_chunked_shared().map(Vec::from)
+    }
+
+    /// Zero-copy variant of [`read_raw_bytes_chunked`](Self::read_raw_bytes_chunked).
+    ///
+    /// The single-chunk case returns a slice of the underlying buffer; only
+    /// genuinely chunked data is copied (to join the chunks).
+    pub fn read_raw_bytes_chunked_shared(&mut self) -> Result<Bytes> {
         let length = self.read_u8()?;
-        if length != length::LONG_INDICATOR {
-            // Simple case: read the specified number of bytes
-            self.read_bytes_vec(length as usize)
+        if length == length::LONG_INDICATOR {
+            self.read_chunks()
         } else {
-            // Chunked case: keep reading chunks until chunk size is 0
-            let mut result = Vec::new();
-            loop {
-                let chunk_size = self.read_ub4()? as usize;
-                if chunk_size == 0 {
-                    break;
-                }
-                let chunk = self.read_bytes_vec(chunk_size)?;
-                result.extend_from_slice(&chunk);
-            }
-            Ok(result)
+            self.read_bytes_owned(length as usize)
         }
+    }
+
+    /// Read `ub4 length + bytes` chunks until a zero-length chunk, joining them.
+    fn read_chunks(&mut self) -> Result<Bytes> {
+        let mut first: Option<Bytes> = None;
+        let mut joined: Option<bytes::BytesMut> = None;
+        loop {
+            let chunk_len = self.read_ub4()? as usize;
+            if chunk_len == 0 {
+                break;
+            }
+            let chunk = self.read_bytes_owned(chunk_len)?;
+            match (&mut first, &mut joined) {
+                (None, _) => first = Some(chunk),
+                (Some(head), None) => {
+                    let mut buf = bytes::BytesMut::with_capacity(head.len() + chunk.len());
+                    buf.extend_from_slice(head);
+                    buf.extend_from_slice(&chunk);
+                    joined = Some(buf);
+                }
+                (Some(_), Some(buf)) => buf.extend_from_slice(&chunk),
+            }
+        }
+        Ok(match (first, joined) {
+            (_, Some(buf)) => buf.freeze(),
+            (Some(single), None) => single,
+            (None, None) => Bytes::new(),
+        })
     }
 
     /// Reset the buffer position to the beginning
@@ -324,8 +350,9 @@ impl ReadBuffer {
             1 => Ok(self.read_u8()? as u32),
             2 => Ok(self.read_u16_be()? as u32),
             3 => {
-                let bytes = self.read_bytes_vec(3)?;
-                Ok((bytes[0] as u32) << 16 | (bytes[1] as u32) << 8 | (bytes[2] as u32))
+                let mut b = [0u8; 3];
+                self.read_bytes(&mut b)?;
+                Ok(u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]))
             }
             4 => self.read_u32_be(),
             _ => Err(Error::InvalidLengthIndicator(len)),
@@ -343,16 +370,10 @@ impl ReadBuffer {
             0 => Ok(0),
             1 => Ok(self.read_u8()? as u64),
             2 => Ok(self.read_u16_be()? as u64),
-            3 => {
-                let bytes = self.read_bytes_vec(3)?;
-                Ok((bytes[0] as u64) << 16 | (bytes[1] as u64) << 8 | (bytes[2] as u64))
-            }
-            4 => Ok(self.read_u32_be()? as u64),
-            5..=7 => {
-                let bytes = self.read_bytes_vec(len as usize)?;
+            3..=7 => {
                 let mut result = 0u64;
-                for &b in &bytes {
-                    result = (result << 8) | (b as u64);
+                for _ in 0..len {
+                    result = (result << 8) | u64::from(self.read_u8()?);
                 }
                 Ok(result)
             }
@@ -374,6 +395,14 @@ impl ReadBuffer {
     /// - Read LONG_INDICATOR (254)
     /// - Read chunks: ub4(chunk_len) + raw bytes, until chunk_len is 0
     pub fn read_bytes_with_length(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(self.read_bytes_with_length_shared()?.map(Vec::from))
+    }
+
+    /// Zero-copy variant of [`read_bytes_with_length`](Self::read_bytes_with_length).
+    ///
+    /// Returns a slice that shares the underlying buffer unless the data was
+    /// sent in multiple chunks.
+    pub fn read_bytes_with_length_shared(&mut self) -> Result<Option<Bytes>> {
         let len = self.read_u8()?;
 
         if len == length::NULL_INDICATOR {
@@ -381,17 +410,7 @@ impl ReadBuffer {
         }
 
         if len == length::LONG_INDICATOR {
-            // Chunked format: read chunks until we get a 0-length chunk
-            let mut result = Vec::new();
-            loop {
-                let chunk_len = self.read_ub4()? as usize;
-                if chunk_len == 0 {
-                    break;
-                }
-                let chunk = self.read_bytes_vec(chunk_len)?;
-                result.extend(chunk);
-            }
-            return Ok(Some(result));
+            return self.read_chunks().map(Some);
         }
 
         let actual_len = if len == length::ESCAPE_CHAR {
@@ -401,11 +420,7 @@ impl ReadBuffer {
             len as usize
         };
 
-        if actual_len == 0 {
-            return Ok(Some(Vec::new()));
-        }
-
-        self.read_bytes_vec(actual_len).map(Some)
+        self.read_bytes_owned(actual_len).map(Some)
     }
 
     /// Read a TNS length-prefixed string (UTF-8)
@@ -416,6 +431,15 @@ impl ReadBuffer {
                 .map(Some)
                 .map_err(|e| Error::DataConversionError(e.to_string())),
         }
+    }
+
+    /// Read a TNS length-prefixed string without copying it.
+    ///
+    /// Invalid UTF-8 is replaced with U+FFFD (which forces a copy).
+    pub fn read_str_with_length(&mut self) -> Result<Option<OracleString>> {
+        Ok(self
+            .read_bytes_with_length_shared()?
+            .map(OracleString::from_utf8_lossy))
     }
 
     /// Read a string with UB4 outer length prefix (used for metadata strings)
@@ -463,7 +487,7 @@ impl ReadBuffer {
         }
 
         if is_negative {
-            Ok(-(value as i64))
+            Ok((value as i64).wrapping_neg())
         } else {
             Ok(value as i64)
         }

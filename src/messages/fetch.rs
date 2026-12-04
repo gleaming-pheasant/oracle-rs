@@ -49,6 +49,34 @@ impl FetchMessage {
         }
     }
 
+    /// Build the fetch request packet with the given sequence number.
+    ///
+    /// TTC field version 18 (23ai) and later require a token number after the
+    /// sequence number.
+    pub fn build_request_with(&self, sequence_number: u8, ttc_field_version: u8) -> Result<Bytes> {
+        let mut buf = WriteBuffer::new();
+        buf.write_u8(MessageType::Function as u8)?;
+        buf.write_u8(FunctionCode::Fetch as u8)?;
+        buf.write_u8(sequence_number)?;
+        if ttc_field_version >= crate::constants::ccap_value::FIELD_VERSION_23_1_EXT_1 {
+            buf.write_ub8(0)?; // token number
+        }
+        buf.write_ub4(u32::from(self.cursor_id))?;
+        buf.write_ub4(self.num_rows)?;
+        let payload = buf.freeze();
+
+        // The header is rewritten by the connection for the negotiated SDU mode.
+        let mut packet = BytesMut::with_capacity(PACKET_HEADER_SIZE + 2 + payload.len());
+        packet.put_u16(0);
+        packet.put_u16(0);
+        packet.put_u8(PacketType::Data as u8);
+        packet.put_u8(0);
+        packet.put_u16(0);
+        packet.put_u16(0); // data flags
+        packet.extend_from_slice(&payload);
+        Ok(packet.freeze())
+    }
+
     /// Build the fetch request packet
     pub fn build_request(&self, _caps: &Capabilities) -> Result<Bytes> {
         let mut buf = WriteBuffer::new();

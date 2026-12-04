@@ -5,6 +5,10 @@
 //! - AES-CBC encryption/decryption
 //! - PBKDF2 key derivation
 //! - Password hashing for 11g and 12c verifiers
+//!
+//! Every function that produces secret material (keys, hashes, decrypted
+//! plaintext) returns it wrapped in [`Zeroizing`], so it is wiped from memory
+//! when dropped. Intermediate buffers are wiped as well.
 
 use aes::cipher::KeyIvInit;
 use cbc::cipher::{block_padding::NoPadding, BlockDecryptMut, BlockEncryptMut};
@@ -12,6 +16,7 @@ use md5::Md5;
 use pbkdf2::pbkdf2_hmac;
 use sha1::Sha1;
 use sha2::{Digest, Sha512};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Error, Result};
 
@@ -20,15 +25,82 @@ type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 type Aes192CbcEnc = cbc::Encryptor<aes::Aes192>;
 type Aes192CbcDec = cbc::Decryptor<aes::Aes192>;
 
+/// AES block size in bytes.
+const BLOCK_SIZE: usize = 16;
+
 /// Zero IV used for Oracle's AES-CBC encryption
-const ZERO_IV: [u8; 16] = [0u8; 16];
+const ZERO_IV: [u8; BLOCK_SIZE] = [0u8; BLOCK_SIZE];
+
+/// Padding scheme applied before AES-CBC encryption.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Padding {
+    /// Pad with zero bytes, only when the input is not block-aligned.
+    Zero,
+    /// PKCS#7: always pad, with each pad byte equal to the pad length.
+    Pkcs7,
+}
+
+fn check_key_len(key: &[u8], expected: usize, name: &str) -> Result<()> {
+    if key.len() == expected {
+        Ok(())
+    } else {
+        Err(Error::Protocol(format!(
+            "{name} key must be {expected} bytes, got {}",
+            key.len()
+        )))
+    }
+}
+
+/// Copy `plaintext` into a zeroizing buffer and pad it.
+///
+/// The buffer is allocated with its final capacity up front so that padding
+/// never reallocates (which would leave an un-wiped copy of the plaintext in
+/// freed memory).
+fn padded_copy(plaintext: &[u8], padding: Padding) -> Zeroizing<Vec<u8>> {
+    let remainder = plaintext.len() % BLOCK_SIZE;
+    let pad_len = match (padding, remainder) {
+        (Padding::Zero, 0) => 0,
+        (Padding::Pkcs7, 0) => BLOCK_SIZE,
+        (_, r) => BLOCK_SIZE - r,
+    };
+    let mut buffer = Zeroizing::new(Vec::with_capacity(plaintext.len() + pad_len));
+    buffer.extend_from_slice(plaintext);
+    #[allow(clippy::cast_possible_truncation)] // pad_len <= 16
+    let pad_byte = match padding {
+        Padding::Zero => 0,
+        Padding::Pkcs7 => pad_len as u8,
+    };
+    buffer.resize(plaintext.len() + pad_len, pad_byte);
+    buffer
+}
+
+fn check_ciphertext(ciphertext: &[u8]) -> Result<()> {
+    if ciphertext.is_empty() || ciphertext.len() % BLOCK_SIZE != 0 {
+        return Err(Error::Protocol(format!(
+            "Ciphertext length must be a multiple of {BLOCK_SIZE} bytes, got {}",
+            ciphertext.len()
+        )));
+    }
+    Ok(())
+}
+
+fn encrypt_256(key: &[u8], plaintext: &[u8], padding: Padding) -> Result<Vec<u8>> {
+    check_key_len(key, 32, "AES-256")?;
+    let mut buffer = padded_copy(plaintext, padding);
+    let len = buffer.len();
+    let cipher = Aes256CbcEnc::new(key.into(), &ZERO_IV.into());
+    let ciphertext = cipher
+        .encrypt_padded_mut::<NoPadding>(&mut buffer, len)
+        .map_err(|e| Error::Protocol(format!("AES encryption failed: {e}")))?;
+    Ok(ciphertext.to_vec())
+}
 
 /// Encrypt data using AES-256-CBC with zero IV and zero padding
 ///
 /// Oracle uses AES-CBC with a zero IV for some protocol encryption.
 /// Zero-byte padding is applied only when necessary (when plaintext is not block-aligned).
 pub fn encrypt_cbc_256(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    encrypt_cbc_256_internal(key, plaintext, false)
+    encrypt_256(key, plaintext, Padding::Zero)
 }
 
 /// Encrypt data using AES-256-CBC with zero IV and PKCS7 padding
@@ -36,128 +108,59 @@ pub fn encrypt_cbc_256(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
 /// This is the variant used for O5LOGON authentication where PKCS7 padding
 /// is expected (session keys, passwords, speedy keys).
 pub fn encrypt_cbc_256_pkcs7(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    encrypt_cbc_256_internal(key, plaintext, true)
-}
-
-fn encrypt_cbc_256_internal(key: &[u8], plaintext: &[u8], use_pkcs7: bool) -> Result<Vec<u8>> {
-    if key.len() != 32 {
-        return Err(Error::Protocol(format!(
-            "AES-256 key must be 32 bytes, got {}",
-            key.len()
-        )));
-    }
-
-    let block_size = 16;
-    let remainder = plaintext.len() % block_size;
-    let mut buffer = plaintext.to_vec();
-
-    // Add padding
-    let padding_len = if remainder == 0 && !use_pkcs7 {
-        0 // No padding needed for zero-padding when already aligned
-    } else if remainder == 0 && use_pkcs7 {
-        block_size // PKCS7 always adds a full block when aligned
-    } else {
-        block_size - remainder
-    };
-
-    if padding_len > 0 {
-        if use_pkcs7 {
-            // PKCS7: pad with the padding length value
-            buffer.extend(std::iter::repeat(padding_len as u8).take(padding_len));
-        } else {
-            // Zero padding
-            buffer.extend(std::iter::repeat(0u8).take(padding_len));
-        }
-    }
-    let total_len = buffer.len();
-
-    let cipher = Aes256CbcEnc::new(key.into(), &ZERO_IV.into());
-    let ciphertext = cipher
-        .encrypt_padded_mut::<NoPadding>(&mut buffer, total_len)
-        .map_err(|e| Error::Protocol(format!("AES encryption failed: {}", e)))?;
-
-    Ok(ciphertext.to_vec())
+    encrypt_256(key, plaintext, Padding::Pkcs7)
 }
 
 /// Decrypt data using AES-256-CBC with zero IV
-pub fn decrypt_cbc_256(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
-    if key.len() != 32 {
-        return Err(Error::Protocol(format!(
-            "AES-256 key must be 32 bytes, got {}",
-            key.len()
-        )));
-    }
-
-    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
-        return Err(Error::Protocol(format!(
-            "Ciphertext length must be a multiple of 16 bytes, got {}",
-            ciphertext.len()
-        )));
-    }
-
+pub fn decrypt_cbc_256(key: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    check_key_len(key, 32, "AES-256")?;
+    check_ciphertext(ciphertext)?;
     let cipher = Aes256CbcDec::new(key.into(), &ZERO_IV.into());
-    let mut buffer = ciphertext.to_vec();
-    let plaintext = cipher
+    let mut buffer = Zeroizing::new(ciphertext.to_vec());
+    let len = cipher
         .decrypt_padded_mut::<NoPadding>(&mut buffer)
-        .map_err(|e| Error::Protocol(format!("AES decryption failed: {}", e)))?;
-
-    Ok(plaintext.to_vec())
+        .map_err(|e| Error::Protocol(format!("AES decryption failed: {e}")))?
+        .len();
+    buffer.truncate(len);
+    Ok(buffer)
 }
 
-/// Encrypt data using AES-192-CBC with zero IV (for 11g authentication)
+/// Encrypt data using AES-192-CBC with zero IV and PKCS7 padding (for 11g authentication)
 pub fn encrypt_cbc_192(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    if key.len() != 24 {
-        return Err(Error::Protocol(format!(
-            "AES-192 key must be 24 bytes, got {}",
-            key.len()
-        )));
-    }
-
-    // Pad to block size (16 bytes)
-    let block_size = 16;
-    let padding_len = block_size - (plaintext.len() % block_size);
-    let mut buffer = plaintext.to_vec();
-    buffer.extend(std::iter::repeat(padding_len as u8).take(padding_len));
-    let msg_len = plaintext.len();
-
+    check_key_len(key, 24, "AES-192")?;
+    let mut buffer = padded_copy(plaintext, Padding::Pkcs7);
+    let len = buffer.len();
     let cipher = Aes192CbcEnc::new(key.into(), &ZERO_IV.into());
     let ciphertext = cipher
-        .encrypt_padded_mut::<NoPadding>(&mut buffer, msg_len + padding_len)
-        .map_err(|e| Error::Protocol(format!("AES encryption failed: {}", e)))?;
-
+        .encrypt_padded_mut::<NoPadding>(&mut buffer, len)
+        .map_err(|e| Error::Protocol(format!("AES encryption failed: {e}")))?;
     Ok(ciphertext.to_vec())
 }
 
 /// Decrypt data using AES-192-CBC with zero IV (for 11g authentication)
-pub fn decrypt_cbc_192(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
-    if key.len() != 24 {
-        return Err(Error::Protocol(format!(
-            "AES-192 key must be 24 bytes, got {}",
-            key.len()
-        )));
-    }
-
-    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
-        return Err(Error::Protocol(format!(
-            "Ciphertext length must be a multiple of 16 bytes, got {}",
-            ciphertext.len()
-        )));
-    }
-
+pub fn decrypt_cbc_192(key: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    check_key_len(key, 24, "AES-192")?;
+    check_ciphertext(ciphertext)?;
     let cipher = Aes192CbcDec::new(key.into(), &ZERO_IV.into());
-    let mut buffer = ciphertext.to_vec();
-    let plaintext = cipher
+    let mut buffer = Zeroizing::new(ciphertext.to_vec());
+    let len = cipher
         .decrypt_padded_mut::<NoPadding>(&mut buffer)
-        .map_err(|e| Error::Protocol(format!("AES decryption failed: {}", e)))?;
-
-    Ok(plaintext.to_vec())
+        .map_err(|e| Error::Protocol(format!("AES decryption failed: {e}")))?
+        .len();
+    buffer.truncate(len);
+    Ok(buffer)
 }
 
 /// Derive a key using PBKDF2-HMAC-SHA512
 ///
 /// Used for Oracle 12c+ authentication to derive session keys.
-pub fn pbkdf2_derive(password: &[u8], salt: &[u8], iterations: u32, length: usize) -> Vec<u8> {
-    let mut key = vec![0u8; length];
+pub fn pbkdf2_derive(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    length: usize,
+) -> Zeroizing<Vec<u8>> {
+    let mut key = Zeroizing::new(vec![0u8; length]);
     pbkdf2_hmac::<Sha512>(password, salt, iterations, &mut key);
     key
 }
@@ -198,18 +201,17 @@ pub fn generate_12c_password_hash(
     password: &[u8],
     verifier_data: &[u8],
     iterations: u32,
-) -> Vec<u8> {
-    // Step 1: Derive password_key using PBKDF2 with speedy key salt
+) -> Zeroizing<Vec<u8>> {
     let password_key = generate_12c_password_key(password, verifier_data, iterations);
 
-    // Step 2: Hash password_key + verifier_data with SHA-512
     let mut hasher = Sha512::new();
-    hasher.update(&password_key);
+    hasher.update(&*password_key);
     hasher.update(verifier_data);
-    let hash = hasher.finalize();
+    let mut hash = hasher.finalize();
 
-    // Return first 32 bytes
-    hash[..32].to_vec()
+    let result = Zeroizing::new(hash[..32].to_vec());
+    hash.zeroize();
+    result
 }
 
 /// Generate the password key for speedy key computation (Oracle 12c)
@@ -220,8 +222,9 @@ pub fn generate_12c_password_key(
     password: &[u8],
     verifier_data: &[u8],
     iterations: u32,
-) -> Vec<u8> {
-    let mut salt = verifier_data.to_vec();
+) -> Zeroizing<Vec<u8>> {
+    let mut salt = Vec::with_capacity(verifier_data.len() + 22);
+    salt.extend_from_slice(verifier_data);
     salt.extend_from_slice(b"AUTH_PBKDF2_SPEEDY_KEY");
     pbkdf2_derive(password, &salt, iterations, 64)
 }
@@ -229,63 +232,90 @@ pub fn generate_12c_password_key(
 /// Generate the password hash for Oracle 11g authentication
 ///
 /// This uses SHA-1 hashing with the verifier data.
-pub fn generate_11g_password_hash(password: &[u8], verifier_data: &[u8]) -> Vec<u8> {
+pub fn generate_11g_password_hash(password: &[u8], verifier_data: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut hasher = Sha1::new();
     hasher.update(password);
     hasher.update(verifier_data);
-    let hash = hasher.finalize();
+    let mut hash = hasher.finalize();
 
-    // Return SHA-1 hash (20 bytes) + 4 zero bytes = 24 bytes for AES-192
-    let mut result = hash.to_vec();
+    // SHA-1 hash (20 bytes) + 4 zero bytes = 24 bytes for AES-192
+    let mut result = Zeroizing::new(Vec::with_capacity(24));
+    result.extend_from_slice(&hash);
     result.extend_from_slice(&[0u8; 4]);
+    hash.zeroize();
     result
+}
+
+fn require_len(what: &str, data: &[u8], min: usize) -> Result<()> {
+    if data.len() < min {
+        return Err(Error::AuthenticationFailed(format!(
+            "{what} too short: expected at least {min} bytes, got {}",
+            data.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Generate the combo key for Oracle 12c authentication
 ///
 /// The combo key is derived from the client and server session key parts
 /// using PBKDF2.
+///
+/// # Errors
+///
+/// Fails if either session key part is shorter than 32 bytes (the server
+/// controls the length of part A, so this must not panic).
 pub fn generate_12c_combo_key(
     session_key_part_a: &[u8],
     session_key_part_b: &[u8],
     salt: &[u8],
     iterations: u32,
-) -> Vec<u8> {
-    // Combine parts: client_key[:32] + server_key[:32] as hex string
-    let combined = format!(
-        "{}{}",
-        hex::encode_upper(&session_key_part_b[..32]),
-        hex::encode_upper(&session_key_part_a[..32])
-    );
+) -> Result<Zeroizing<Vec<u8>>> {
+    require_len("server session key", session_key_part_a, 32)?;
+    require_len("client session key", session_key_part_b, 32)?;
 
-    // Derive combo key using PBKDF2
-    pbkdf2_derive(combined.as_bytes(), salt, iterations, 32)
+    // Combine parts: client_key[:32] + server_key[:32] as hex string
+    let mut combined = Zeroizing::new(String::with_capacity(128));
+    combined.push_str(&Zeroizing::new(hex::encode_upper(&session_key_part_b[..32])));
+    combined.push_str(&Zeroizing::new(hex::encode_upper(&session_key_part_a[..32])));
+
+    Ok(pbkdf2_derive(combined.as_bytes(), salt, iterations, 32))
 }
 
 /// Generate the combo key for Oracle 11g authentication
 ///
 /// The combo key is derived by XORing session key parts and hashing with MD5.
-pub fn generate_11g_combo_key(session_key_part_a: &[u8], session_key_part_b: &[u8]) -> Vec<u8> {
+///
+/// # Errors
+///
+/// Fails if either session key part is shorter than 40 bytes.
+pub fn generate_11g_combo_key(
+    session_key_part_a: &[u8],
+    session_key_part_b: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    require_len("server session key", session_key_part_a, 40)?;
+    require_len("client session key", session_key_part_b, 40)?;
+
     // XOR bytes 16-40 from both parts
-    let mut xored = vec![0u8; 24];
-    for i in 0..24 {
-        xored[i] = session_key_part_a[16 + i] ^ session_key_part_b[16 + i];
+    let mut xored = Zeroizing::new([0u8; 24]);
+    for (out, (a, b)) in xored
+        .iter_mut()
+        .zip(session_key_part_a[16..40].iter().zip(&session_key_part_b[16..40]))
+    {
+        *out = a ^ b;
     }
 
     // MD5 hash of first 16 bytes + MD5 hash of remaining 8 bytes
-    let mut hasher1 = Md5::new();
-    hasher1.update(&xored[..16]);
-    let part1 = hasher1.finalize();
+    let mut part1 = Md5::digest(&xored[..16]);
+    let mut part2 = Md5::digest(&xored[16..]);
 
-    let mut hasher2 = Md5::new();
-    hasher2.update(&xored[16..]);
-    let part2 = hasher2.finalize();
-
-    // Combine and take first 24 bytes
-    let mut result = part1.to_vec();
+    let mut result = Zeroizing::new(Vec::with_capacity(32));
+    result.extend_from_slice(&part1);
     result.extend_from_slice(&part2);
     result.truncate(24);
-    result
+    part1.zeroize();
+    part2.zeroize();
+    Ok(result)
 }
 
 /// Generate a random salt for password encryption
@@ -297,9 +327,9 @@ pub fn generate_salt() -> [u8; 16] {
 }
 
 /// Generate random session key part for client
-pub fn generate_session_key_part(length: usize) -> Vec<u8> {
+pub fn generate_session_key_part(length: usize) -> Zeroizing<Vec<u8>> {
     use rand::RngCore;
-    let mut key = vec![0u8; length];
+    let mut key = Zeroizing::new(vec![0u8; length]);
     rand::thread_rng().fill_bytes(&mut key);
     key
 }
@@ -398,7 +428,7 @@ mod tests {
         let part_a = [0x11u8; 48];
         let part_b = [0x22u8; 48];
 
-        let combo = generate_11g_combo_key(&part_a, &part_b);
+        let combo = generate_11g_combo_key(&part_a, &part_b).unwrap();
         assert_eq!(combo.len(), 24);
     }
 
@@ -409,8 +439,15 @@ mod tests {
         let salt = [0x33u8; 16];
         let iterations = 3;
 
-        let combo = generate_12c_combo_key(&part_a, &part_b, &salt, iterations);
+        let combo = generate_12c_combo_key(&part_a, &part_b, &salt, iterations).unwrap();
         assert_eq!(combo.len(), 32);
+    }
+
+    #[test]
+    fn test_combo_keys_reject_short_session_keys() {
+        // A malicious server controls the length of part A; this must error, not panic.
+        assert!(generate_12c_combo_key(&[0u8; 16], &[0u8; 32], &[0u8; 16], 1).is_err());
+        assert!(generate_11g_combo_key(&[0u8; 16], &[0u8; 48]).is_err());
     }
 
     #[test]
@@ -446,7 +483,7 @@ mod tests {
              e6af08c27ea59957d9fd15a781916f597e74dc08a23bc6bbf4d3f7526c016b4d"
         ).unwrap();
         assert_eq!(
-            password_key, expected_key,
+            *password_key, expected_key,
             "Password key mismatch!\nGot: {}\nExpected: {}",
             hex::encode(&password_key),
             hex::encode(&expected_key)
@@ -456,7 +493,7 @@ mod tests {
         let password_hash = generate_12c_password_hash(password, &verifier_data, iterations);
         let expected_hash = hex::decode("37eb93ac57f243a39a460ec61e898cba2fda3986cc76191778fdecdfac5ba7e3").unwrap();
         assert_eq!(
-            password_hash, expected_hash,
+            *password_hash, expected_hash,
             "Password hash mismatch!\nGot: {}\nExpected: {}",
             hex::encode(&password_hash),
             hex::encode(&expected_hash)
@@ -515,7 +552,7 @@ mod tests {
             &session_key_part_b,
             &csk_salt,
             sder_count,
-        );
+        ).unwrap();
         // Python: 3a3cea52f478c52695fa13f2ff2d2b7aa8fa278aebf40dfdfe5393daa011b56d
         assert_eq!(
             hex::encode(&combo_key),

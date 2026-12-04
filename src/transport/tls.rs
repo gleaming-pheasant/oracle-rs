@@ -23,6 +23,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 use crate::error::{Error, Result};
+use crate::secret::Password;
 
 /// TLS configuration for Oracle connections
 #[derive(Debug, Clone)]
@@ -39,8 +40,8 @@ pub struct TlsConfig {
     pub client_key_path: Option<String>,
     /// Oracle wallet directory path
     pub wallet_path: Option<String>,
-    /// Wallet password
-    pub wallet_password: Option<String>,
+    /// Wallet password (zeroized on drop, redacted in `Debug`)
+    pub wallet_password: Option<Password>,
     /// Whether to match server DN
     pub ssl_server_dn_match: bool,
     /// Expected server certificate DN
@@ -69,7 +70,11 @@ impl TlsConfig {
         Self::default()
     }
 
-    /// Disable server certificate verification (NOT recommended for production)
+    /// Request that server certificate verification be disabled.
+    ///
+    /// This is **not supported**: [`build_client_config`](Self::build_client_config)
+    /// returns an error when it is set, rather than silently verifying anyway (which
+    /// is what earlier versions did) or silently trusting any certificate.
     pub fn danger_accept_invalid_certs(mut self) -> Self {
         self.verify_server = false;
         self
@@ -101,7 +106,7 @@ impl TlsConfig {
     /// Set Oracle wallet path
     pub fn with_wallet(mut self, path: impl Into<String>, password: Option<String>) -> Self {
         self.wallet_path = Some(path.into());
-        self.wallet_password = password;
+        self.wallet_password = password.map(Password::from);
         self
     }
 
@@ -114,6 +119,21 @@ impl TlsConfig {
 
     /// Build the rustls ClientConfig from this configuration
     pub fn build_client_config(&self) -> Result<ClientConfig> {
+        // Refuse settings we cannot honour, rather than giving a false sense of
+        // security (DN matching) or quietly ignoring them.
+        if !self.verify_server {
+            return Err(Error::FeatureNotSupported(
+                "disabling TLS server certificate verification".to_string(),
+            ));
+        }
+        if self.ssl_server_dn_match && self.ssl_server_cert_dn.is_some() {
+            return Err(Error::FeatureNotSupported(
+                "matching the server certificate against an explicit DN (ssl_server_cert_dn); \
+                 the certificate is still verified against the host name"
+                    .to_string(),
+            ));
+        }
+
         let mut root_store = RootCertStore::empty();
 
         // Load root certificates
@@ -154,7 +174,10 @@ impl TlsConfig {
         } else if let Some(wallet_path) = &self.wallet_path {
             // Try to load client cert from wallet
             let certs_result = load_client_certs_from_wallet(wallet_path);
-            let key_result = load_private_key_from_wallet(wallet_path, self.wallet_password.as_deref());
+            let key_result = load_private_key_from_wallet(
+                wallet_path,
+                self.wallet_password.as_ref().map(Password::expose),
+            );
 
             if let (Ok(certs), Ok(Some(key))) = (certs_result, key_result) {
                 if !certs.is_empty() {
@@ -471,7 +494,7 @@ mod tests {
         let config = TlsConfig::new().with_wallet("/opt/oracle/wallet", Some("password".to_string()));
 
         assert_eq!(config.wallet_path, Some("/opt/oracle/wallet".to_string()));
-        assert_eq!(config.wallet_password, Some("password".to_string()));
+        assert_eq!(config.wallet_password.as_ref().map(Password::expose), Some("password"));
     }
 
     #[test]

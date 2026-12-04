@@ -5,14 +5,11 @@
 //! executed, its cursor ID and metadata are cached. Subsequent executions
 //! of the same SQL text can reuse the cached cursor, skipping the parse phase.
 //!
-//! # Known limitation: server-side cursor cleanup
+//! # Server-side cursors
 //!
-//! When a cursor completes or a cached statement is evicted, we reset the
-//! cursor_id to 0 locally but do not send a cursor-close message to the
-//! server. Python-oracledb piggybacks close-cursor requests on subsequent
-//! messages to free server resources. For long-running connections with many
-//! distinct SQL statements, this could lead to server-side cursor accumulation.
-//! Oracle will eventually reclaim these, but explicit cleanup would be better.
+//! A cached statement keeps its server cursor open so it can be re-executed.
+//! When an entry is evicted, replaced or cleared, its cursor id is returned to
+//! the connection, which closes it with a piggyback message on the next call.
 
 use indexmap::IndexMap;
 use std::time::Instant;
@@ -122,49 +119,49 @@ impl StatementCache {
     /// Store a statement in the cache
     ///
     /// DDL statements are never cached. If the cache is full, the least
-    /// recently used statement is evicted and its cursor ID is queued for closing.
-    pub fn put(&mut self, sql: String, statement: Statement) {
-        if self.max_size == 0 {
-            return;
+    /// recently used statement is evicted and its cursor ID is returned so the
+    /// caller can close it on the server. A statement that is not cached (DDL,
+    /// no cursor, caching disabled) returns `None`; its cursor stays the
+    /// caller's to close.
+    pub fn put(&mut self, sql: String, statement: Statement) -> Option<u16> {
+        if self.max_size == 0 || statement.is_ddl() || statement.cursor_id() == 0 {
+            // Not cacheable: the caller owns (and must close) its cursor.
+            return None;
         }
 
-        // Never cache DDL statements (CREATE, ALTER, DROP, etc.)
-        if statement.is_ddl() {
-            tracing::trace!(sql = sql, "Not caching DDL statement");
-            return;
-        }
-
-        // Don't cache statements without a cursor_id (not yet executed)
-        if statement.cursor_id() == 0 {
-            tracing::trace!(sql = sql, "Not caching statement without cursor_id");
-            return;
-        }
-
-        // Check if already cached (update it)
+        // Already cached: replace, returning the old cursor if it differs.
         if let Some(cached) = self.cache.get_mut(&sql) {
+            let old = cached.statement.cursor_id();
             cached.statement = statement;
             cached.in_use = false;
             cached.touch();
-            tracing::trace!(sql = sql, "Updated existing cache entry");
-            return;
+            let new = cached.statement.cursor_id();
+            return (old != 0 && old != new).then_some(old);
         }
 
-        // Evict LRU entry if cache is full
-        if self.cache.len() >= self.max_size {
-            self.evict_lru();
-        }
-
+        let evicted = if self.cache.len() >= self.max_size {
+            self.evict_lru()
+        } else {
+            None
+        };
         tracing::trace!(
             sql = sql,
             cursor_id = statement.cursor_id(),
             "Adding statement to cache"
         );
         self.cache.insert(sql, CachedStatement::new(statement));
+        evicted
     }
 
-    /// Return a statement to the cache after use
-    ///
-    /// This marks the statement as no longer in use so it can be reused.
+    /// Remove a statement, returning its server cursor (which must be closed).
+    pub fn remove(&mut self, sql: &str) -> Option<u16> {
+        self.cache
+            .swap_remove(sql)
+            .map(|cached| cached.statement.cursor_id())
+            .filter(|&id| id != 0)
+    }
+
+    /// Mark a statement obtained with [`get`](Self::get) as no longer in use.
     pub fn return_statement(&mut self, sql: &str) {
         if let Some(cached) = self.cache.get_mut(sql) {
             cached.in_use = false;
@@ -191,9 +188,16 @@ impl StatementCache {
     /// Clear all cached statements
     ///
     /// This should be called when the session changes (e.g., DRCP session switch).
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self) -> Vec<u16> {
+        let cursors = self
+            .cache
+            .values()
+            .map(|cached| cached.statement.cursor_id())
+            .filter(|&id| id != 0)
+            .collect();
         self.cache.clear();
         tracing::debug!("Statement cache cleared");
+        cursors
     }
 
     /// Get the current number of cached statements
@@ -212,7 +216,7 @@ impl StatementCache {
     }
 
     /// Evict the least recently used entry
-    fn evict_lru(&mut self) {
+    fn evict_lru(&mut self) -> Option<u16> {
         // Find the LRU entry (first entry that's not in use)
         let lru_key = self
             .cache
@@ -221,18 +225,18 @@ impl StatementCache {
             .min_by_key(|(_, cached)| cached.last_used)
             .map(|(key, _)| key.clone());
 
-        if let Some(key) = lru_key {
-            if let Some(cached) = self.cache.swap_remove(&key) {
-                tracing::trace!(
-                    sql = key,
-                    cursor_id = cached.statement.cursor_id(),
-                    "Evicted LRU statement from cache"
-                );
-            }
-        } else {
+        let Some(key) = lru_key else {
             // All statements are in use - this is rare but possible
             tracing::warn!("Statement cache full and all statements in use");
-        }
+            return None;
+        };
+        let cached = self.cache.swap_remove(&key)?;
+        tracing::trace!(
+            sql = key,
+            cursor_id = cached.statement.cursor_id(),
+            "Evicted LRU statement from cache"
+        );
+        Some(cached.statement.cursor_id()).filter(|&id| id != 0)
     }
 }
 

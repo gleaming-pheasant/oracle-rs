@@ -427,6 +427,7 @@ pub mod ccap_value {
     pub const FIELD_VERSION_19_1: u8 = 12;
     pub const FIELD_VERSION_21_1: u8 = 16;
     pub const FIELD_VERSION_23_1: u8 = 17;
+    pub const FIELD_VERSION_23_1_EXT_1: u8 = 18;
     pub const FIELD_VERSION_23_4: u8 = 24;
     pub const FIELD_VERSION_MAX: u8 = 24;
 

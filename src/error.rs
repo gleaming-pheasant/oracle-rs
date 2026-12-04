@@ -181,6 +181,32 @@ pub enum Error {
     #[error("unexpected NULL value")]
     UnexpectedNull,
 
+    /// A value could not be converted to the requested Rust type
+    #[error("cannot convert {actual} value to {expected}")]
+    TypeMismatch {
+        /// The Rust type that was requested
+        expected: &'static str,
+        /// The kind of value that was found
+        actual: &'static str,
+    },
+
+    /// No column with the given name exists in the row
+    #[error("no column named {0:?}")]
+    ColumnNotFound(String),
+
+    /// Column index past the end of the row
+    #[error("column index {index} out of range for row with {len} columns")]
+    ColumnIndexOutOfRange {
+        /// The requested index
+        index: usize,
+        /// The number of columns in the row
+        len: usize,
+    },
+
+    /// An identifier (for example a savepoint name) is not a valid, safe Oracle identifier
+    #[error("invalid identifier: {0:?}")]
+    InvalidIdentifier(String),
+
     // =========================================================================
     // I/O Errors
     // =========================================================================
