@@ -408,6 +408,9 @@ pub struct Statement {
     no_prefetch: bool,
     /// Whether this is a DML RETURNING statement
     is_returning: bool,
+    /// Bind types and buffer sizes the server cursor was last bound with
+    /// (PL/SQL); a re-execute must rebind if these change
+    bind_shape: Vec<(OracleType, u32)>,
 }
 
 impl Statement {
@@ -428,6 +431,7 @@ impl Statement {
             requires_define: false,
             no_prefetch: false,
             is_returning: false,
+            bind_shape: Vec::new(),
         };
 
         stmt.parse();
@@ -773,6 +777,16 @@ impl Statement {
             .to_uppercase()
     }
 
+    /// Bind types and buffer sizes the server cursor was last bound with
+    pub fn bind_shape(&self) -> &[(OracleType, u32)] {
+        &self.bind_shape
+    }
+
+    /// Record the bind types and buffer sizes sent with a full execute
+    pub fn set_bind_shape(&mut self, shape: Vec<(OracleType, u32)>) {
+        self.bind_shape = shape;
+    }
+
     /// Clear statement state for re-execution
     pub fn clear(&mut self) {
         self.cursor_id = 0;
@@ -781,6 +795,7 @@ impl Statement {
         self.binds_changed = false;
         self.requires_define = false;
         self.no_prefetch = false;
+        self.bind_shape.clear();
     }
 
     /// Clone statement for cache reuse, preserving cursor_id and metadata
@@ -801,6 +816,7 @@ impl Statement {
             requires_define: false,
             no_prefetch: self.no_prefetch,
             is_returning: self.is_returning,
+            bind_shape: self.bind_shape.clone(),
         }
     }
 }

@@ -159,6 +159,35 @@ impl IntoIterator for QueryResult {
     }
 }
 
+/// What a successful execution leaves the statement's cursor needed for
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorDisposition {
+    /// Query with every row fetched
+    QueryDone,
+    /// Query with rows left; the caller fetches more with the cursor id
+    QueryOpen,
+    /// DML, DDL or PL/SQL: no fetch phase
+    Executed,
+    /// PL/SQL that returned implicit results, which are fetched through
+    /// child cursors of this one
+    HasChildren,
+}
+
+impl CursorDisposition {
+    fn query(has_more_rows: bool) -> Self {
+        if has_more_rows {
+            Self::QueryOpen
+        } else {
+            Self::QueryDone
+        }
+    }
+
+    /// Whether a cursor the cache can't keep may be closed now
+    fn can_close(self) -> bool {
+        matches!(self, Self::QueryDone | Self::Executed)
+    }
+}
+
 /// Result from executing a PL/SQL block with OUT parameters
 #[derive(Debug)]
 pub struct PlsqlResult {
@@ -280,8 +309,9 @@ struct ConnectionInner {
     large_sdu: bool,
     /// Sequence number for TTC messages (increments per message)
     sequence_number: u8,
-    /// Statement cache for prepared statement reuse
-    statement_cache: Option<StatementCache>,
+    /// Statement cache for prepared statement reuse; also queues cursors to
+    /// close. A size of 0 disables caching but still closes cursors.
+    statement_cache: StatementCache,
 }
 
 impl ConnectionInner {
@@ -294,12 +324,21 @@ impl ConnectionInner {
             sdu_size: 8192,
             large_sdu: false,
             sequence_number: 0,
-            statement_cache: if cache_size > 0 {
-                Some(StatementCache::new(cache_size))
-            } else {
-                None
-            },
+            statement_cache: StatementCache::new(cache_size),
         }
+    }
+
+    /// Assign sequence numbers to an execute message, attaching any queued
+    /// cursor closes as a piggyback ahead of it
+    fn prepare_execute(&mut self, msg: &mut ExecuteMessage<'_>) {
+        let to_close = self.statement_cache.take_cursors_to_close();
+        if !to_close.is_empty() {
+            tracing::trace!(cursors = ?to_close, "Closing cursors via piggyback");
+            let seq_num = self.next_sequence_number();
+            msg.set_cursors_to_close(to_close, seq_num);
+        }
+        let seq_num = self.next_sequence_number();
+        msg.set_sequence_number(seq_num);
     }
 
     /// Get the next sequence number (auto-increments, wraps at 255 to 1)
@@ -1187,63 +1226,22 @@ impl Connection {
     pub async fn execute(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         self.ensure_ready().await?;
 
-        // Check statement cache for existing prepared statement
-        let (statement, from_cache) = {
-            let mut inner = self.inner.lock().await;
-            if let Some(ref mut cache) = inner.statement_cache {
-                if let Some(cached_stmt) = cache.get(sql) {
-                    tracing::trace!(sql = sql, cursor_id = cached_stmt.cursor_id(), "Using cached statement (execute)");
-                    (cached_stmt, true)
-                } else {
-                    (Statement::new(sql), false)
-                }
-            } else {
-                (Statement::new(sql), false)
-            }
-        };
+        let (statement, from_cache) = self.checkout_statement(sql).await;
 
         let result = match statement.statement_type() {
             StatementType::Query => self.execute_query_with_params(&statement, params).await,
             _ => self.execute_dml_with_params(&statement, params).await,
         };
 
-        // Return statement to cache or cache it for the first time
-        match &result {
-            Ok(query_result) => {
-                let mut inner = self.inner.lock().await;
-                if let Some(ref mut cache) = inner.statement_cache {
-                    let should_close_cursor = if statement.statement_type() == StatementType::Query {
-                        !query_result.has_more_rows
-                    } else {
-                        true // DML/DDL/PL-SQL: always close
-                    };
-
-                    if from_cache {
-                        cache.return_statement(sql);
-                        if should_close_cursor {
-                            cache.mark_cursor_closed(sql);
-                        }
-                    } else if query_result.cursor_id > 0 && !statement.is_ddl() {
-                        let mut stmt_to_cache = statement.clone();
-                        stmt_to_cache.set_cursor_id(query_result.cursor_id);
-                        stmt_to_cache.set_executed(true);
-                        cache.put(sql.to_string(), stmt_to_cache);
-                        if should_close_cursor {
-                            cache.mark_cursor_closed(sql);
-                        }
-                    }
-                }
+        let disposition = result.as_ref().ok().map(|r| {
+            if statement.is_query() {
+                CursorDisposition::query(r.has_more_rows)
+            } else {
+                CursorDisposition::Executed
             }
-            Err(_) => {
-                if from_cache {
-                    let mut inner = self.inner.lock().await;
-                    if let Some(ref mut cache) = inner.statement_cache {
-                        cache.return_statement(sql);
-                        cache.mark_cursor_closed(sql);
-                    }
-                }
-            }
-        }
+        });
+        self.release_statement(&statement, from_cache, result.as_ref().ok().map(|r| r.cursor_id), disposition, None)
+            .await;
 
         result
     }
@@ -1263,69 +1261,21 @@ impl Connection {
     pub async fn query(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         self.ensure_ready().await?;
 
-        // Check statement cache for existing prepared statement
-        let (statement, from_cache) = {
-            let mut inner = self.inner.lock().await;
-            if let Some(ref mut cache) = inner.statement_cache {
-                if let Some(cached_stmt) = cache.get(sql) {
-                    tracing::trace!(sql = sql, cursor_id = cached_stmt.cursor_id(), "Using cached statement");
-                    (cached_stmt, true)
-                } else {
-                    (Statement::new(sql), false)
-                }
-            } else {
-                (Statement::new(sql), false)
-            }
-        };
-
-        // If using cached statement, save the columns (Oracle won't resend on reexecute)
-        let cached_columns = if from_cache {
-            Some(statement.columns().to_vec())
-        } else {
-            None
-        };
+        let (statement, from_cache) = self.checkout_statement(sql).await;
 
         let mut result = self.execute_query_with_params(&statement, params).await;
 
-        // For cached statements, restore columns if Oracle didn't send them
-        if let (Ok(ref mut query_result), Some(columns)) = (&mut result, cached_columns) {
-            if query_result.columns.is_empty() && !columns.is_empty() {
-                query_result.columns = columns;
+        // Oracle doesn't resend columns on re-execute; restore the cached ones
+        if let Ok(ref mut query_result) = result {
+            if from_cache && query_result.columns.is_empty() && !statement.columns().is_empty() {
+                query_result.columns = statement.columns().to_vec();
             }
         }
 
-        // Return statement to cache or cache it for the first time
-        match &result {
-            Ok(query_result) => {
-                let mut inner = self.inner.lock().await;
-                if let Some(ref mut cache) = inner.statement_cache {
-                    if from_cache {
-                        cache.return_statement(sql);
-                        if !query_result.has_more_rows {
-                            cache.mark_cursor_closed(sql);
-                        }
-                    } else if query_result.cursor_id > 0 && !statement.is_ddl() {
-                        let mut stmt_to_cache = statement.clone();
-                        stmt_to_cache.set_cursor_id(query_result.cursor_id);
-                        stmt_to_cache.set_executed(true);
-                        stmt_to_cache.set_columns(query_result.columns.clone());
-                        cache.put(sql.to_string(), stmt_to_cache);
-                        if !query_result.has_more_rows {
-                            cache.mark_cursor_closed(sql);
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                if from_cache {
-                    let mut inner = self.inner.lock().await;
-                    if let Some(ref mut cache) = inner.statement_cache {
-                        cache.return_statement(sql);
-                        cache.mark_cursor_closed(sql);
-                    }
-                }
-            }
-        }
+        let disposition = result.as_ref().ok().map(|r| CursorDisposition::query(r.has_more_rows));
+        let columns = result.as_ref().ok().map(|r| r.columns.clone());
+        self.release_statement(&statement, from_cache, result.as_ref().ok().map(|r| r.cursor_id), disposition, columns)
+            .await;
 
         self.handle_result(result)
     }
@@ -1334,53 +1284,89 @@ impl Connection {
     pub async fn execute_dml_sql(&self, sql: &str, params: &[Value]) -> Result<u64> {
         self.ensure_ready().await?;
 
-        // Check statement cache for existing prepared statement
-        let (statement, from_cache) = {
-            let mut inner = self.inner.lock().await;
-            if let Some(ref mut cache) = inner.statement_cache {
-                if let Some(cached_stmt) = cache.get(sql) {
-                    tracing::trace!(sql = sql, cursor_id = cached_stmt.cursor_id(), "Using cached DML statement");
-                    (cached_stmt, true)
-                } else {
-                    (Statement::new(sql), false)
-                }
-            } else {
-                (Statement::new(sql), false)
-            }
-        };
+        let (statement, from_cache) = self.checkout_statement(sql).await;
 
         let result = self.execute_dml_with_params(&statement, params).await;
 
-        // Return statement to cache or cache it for the first time
-        // DML cursors are always closed after execution (no fetch phase)
-        match &result {
-            Ok(query_result) => {
-                let mut inner = self.inner.lock().await;
-                if let Some(ref mut cache) = inner.statement_cache {
-                    if from_cache {
-                        cache.return_statement(sql);
-                        cache.mark_cursor_closed(sql);
-                    } else if query_result.cursor_id > 0 && !statement.is_ddl() {
-                        let mut stmt_to_cache = statement.clone();
-                        stmt_to_cache.set_cursor_id(query_result.cursor_id);
-                        stmt_to_cache.set_executed(true);
-                        cache.put(sql.to_string(), stmt_to_cache);
-                        cache.mark_cursor_closed(sql);
-                    }
-                }
-            }
-            Err(_) => {
-                if from_cache {
-                    let mut inner = self.inner.lock().await;
-                    if let Some(ref mut cache) = inner.statement_cache {
-                        cache.return_statement(sql);
-                        cache.mark_cursor_closed(sql);
-                    }
-                }
-            }
-        }
+        let disposition = result.as_ref().ok().map(|_| CursorDisposition::Executed);
+        self.release_statement(&statement, from_cache, result.as_ref().ok().map(|r| r.cursor_id), disposition, None)
+            .await;
 
         self.handle_result(result).map(|r| r.rows_affected)
+    }
+
+    /// Take a statement for `sql` from the cache, or make a fresh one
+    ///
+    /// Returns the statement and whether it came from the cache. A cached
+    /// statement is marked in use until [`release_statement`](Self::release_statement).
+    async fn checkout_statement(&self, sql: &str) -> (Statement, bool) {
+        let mut inner = self.inner.lock().await;
+        match inner.statement_cache.get(sql) {
+            Some(cached) => {
+                tracing::trace!(sql = sql, cursor_id = cached.cursor_id(), "Using cached statement");
+                (cached, true)
+            }
+            None => (Statement::new(sql), false),
+        }
+    }
+
+    /// Hand a statement back after execution, following python-oracledb:
+    ///
+    /// - On success the cursor stays open for re-execution: a cached statement
+    ///   is returned to the cache, a fresh one is added to it. A cursor the
+    ///   cache can't keep is queued for closing once nothing needs it.
+    /// - On error (`disposition` is `None`) a cached statement's cursor is
+    ///   queued for closing and reset, so the next execution parses again.
+    async fn release_statement(
+        &self,
+        statement: &Statement,
+        from_cache: bool,
+        cursor_id: Option<u16>,
+        disposition: Option<CursorDisposition>,
+        columns: Option<Vec<ColumnInfo>>,
+    ) {
+        let sql = statement.sql();
+        let mut inner = self.inner.lock().await;
+        let cache = &mut inner.statement_cache;
+
+        let Some(disposition) = disposition else {
+            if from_cache {
+                cache.return_statement(sql);
+                cache.mark_cursor_closed(sql);
+            }
+            return;
+        };
+
+        if from_cache {
+            cache.return_statement(sql);
+            if disposition == CursorDisposition::QueryDone {
+                cache.mark_cursor_closed(sql);
+            } else if statement.binds_changed() {
+                // The cursor was rebound; record its new bind shape
+                cache.put(sql.to_string(), statement.clone_for_reuse());
+            }
+            return;
+        }
+
+        let cursor_id = cursor_id.unwrap_or(0);
+        if cursor_id == 0 {
+            return;
+        }
+
+        let mut to_cache = statement.clone();
+        to_cache.set_cursor_id(cursor_id);
+        to_cache.set_executed(true);
+        if let Some(columns) = columns {
+            to_cache.set_columns(columns);
+        }
+
+        if cache.put(sql.to_string(), to_cache) {
+            if disposition == CursorDisposition::QueryDone {
+                cache.mark_cursor_closed(sql);
+            }
+        } else if disposition.can_close() {
+            cache.add_cursor_to_close(cursor_id);
+        }
     }
 
     /// Execute a PL/SQL block with IN/OUT/INOUT parameters
@@ -1435,7 +1421,7 @@ impl Connection {
     pub async fn execute_plsql(&self, sql: &str, params: &[BindParam]) -> Result<PlsqlResult> {
         self.ensure_ready().await?;
 
-        let statement = Statement::new(sql);
+        let (mut statement, from_cache) = self.checkout_statement(sql).await;
 
         // Build values for bind parameters
         // IN params: use provided value or Null
@@ -1485,16 +1471,55 @@ impl Connection {
             })
             .collect();
 
+        // A re-execute doesn't resend bind metadata, so if the types or buffer
+        // sizes differ from what the cursor was bound with, rebind it
+        let bind_shape: Vec<(OracleType, u32)> =
+            bind_metadata.iter().map(|m| (m.oracle_type, m.buffer_size)).collect();
+        if statement.cursor_id() != 0 && statement.bind_shape() != bind_shape.as_slice() {
+            statement.set_binds_changed(true);
+        }
+        statement.set_bind_shape(bind_shape);
+
+        let result = self
+            .execute_plsql_statement(&statement, bind_values, bind_metadata, params)
+            .await;
+
+        let (cursor_id, disposition) = match &result {
+            Ok((plsql_result, cursor_id)) => {
+                let disposition = if plsql_result.implicit_results.is_empty() {
+                    CursorDisposition::Executed
+                } else {
+                    CursorDisposition::HasChildren
+                };
+                (Some(*cursor_id), Some(disposition))
+            }
+            Err(_) => (None, None),
+        };
+        self.release_statement(&statement, from_cache, cursor_id, disposition, None)
+            .await;
+
+        result.map(|(plsql_result, _)| plsql_result)
+    }
+
+    /// Send a PL/SQL execute and parse its response
+    ///
+    /// Returns the result and the statement's server cursor id.
+    async fn execute_plsql_statement(
+        &self,
+        statement: &Statement,
+        bind_values: Vec<Value>,
+        bind_metadata: Vec<crate::messages::BindMetadata>,
+        params: &[BindParam],
+    ) -> Result<(PlsqlResult, u16)> {
         // Create execute message with PL/SQL options
         let options = ExecuteOptions::for_plsql();
-        let mut execute_msg = ExecuteMessage::new(&statement, options);
+        let mut execute_msg = ExecuteMessage::new(statement, options);
         execute_msg.set_bind_values(bind_values);
         execute_msg.set_bind_metadata(bind_metadata);
 
         let mut inner = self.inner.lock().await;
         let large_sdu = inner.large_sdu;
-        let seq_num = inner.next_sequence_number();
-        execute_msg.set_sequence_number(seq_num);
+        inner.prepare_execute(&mut execute_msg);
         let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
         inner.send(&request).await?;
 
@@ -1568,8 +1593,7 @@ impl Connection {
 
         let mut inner = self.inner.lock().await;
         let large_sdu = inner.large_sdu;
-        let seq_num = inner.next_sequence_number();
-        execute_msg.set_sequence_number(seq_num);
+        inner.prepare_execute(&mut execute_msg);
         let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
         inner.send(&request).await?;
 
@@ -1870,8 +1894,7 @@ impl Connection {
 
         let mut inner = self.inner.lock().await;
         let large_sdu = inner.large_sdu;
-        let seq_num = inner.next_sequence_number();
-        execute_msg.set_sequence_number(seq_num);
+        inner.prepare_execute(&mut execute_msg);
 
         let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
         inner.send(&request).await?;
@@ -2140,8 +2163,7 @@ impl Connection {
 
         let mut inner = self.inner.lock().await;
         let large_sdu = inner.large_sdu;
-        let seq_num = inner.next_sequence_number();
-        execute_msg.set_sequence_number(seq_num);
+        inner.prepare_execute(&mut execute_msg);
         let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
         inner.send(&request).await?;
 
@@ -2233,8 +2255,7 @@ impl Connection {
 
         let mut inner = self.inner.lock().await;
         let large_sdu = inner.large_sdu;
-        let seq_num = inner.next_sequence_number();
-        execute_msg.set_sequence_number(seq_num);
+        inner.prepare_execute(&mut execute_msg);
         let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
         inner.send(&request).await?;
 
@@ -2294,9 +2315,10 @@ impl Connection {
             return Ok(());
         }
 
-        // Send close cursor message
-        // For now, just mark it as closed - the cursor will be cleaned up
-        // when the connection is closed or reused
+        // Queue the cursor; it is closed on the server with the next request
+        let mut inner = self.inner.lock().await;
+        inner.statement_cache.add_cursor_to_close(cursor.cursor_id());
+        drop(inner);
         cursor.mark_closed();
         Ok(())
     }
@@ -2406,8 +2428,7 @@ impl Connection {
 
         let mut inner = self.inner.lock().await;
         let large_sdu = inner.large_sdu;
-        let seq_num = inner.next_sequence_number();
-        execute_msg.set_sequence_number(seq_num);
+        inner.prepare_execute(&mut execute_msg);
         let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
         inner.send(&request).await?;
 
@@ -2446,8 +2467,7 @@ impl Connection {
             // Re-execute with defines
             let define_options = ExecuteOptions::for_query(prefetch_rows);
             let mut define_msg = ExecuteMessage::new(&stmt_with_define, define_options);
-            let seq_num = inner.next_sequence_number();
-            define_msg.set_sequence_number(seq_num);
+            inner.prepare_execute(&mut define_msg);
 
             let define_request = define_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
             inner.send(&define_request).await?;
@@ -2490,8 +2510,7 @@ impl Connection {
 
         let mut inner = self.inner.lock().await;
         let large_sdu = inner.large_sdu;
-        let seq_num = inner.next_sequence_number();
-        execute_msg.set_sequence_number(seq_num);
+        inner.prepare_execute(&mut execute_msg);
         let request = execute_msg.build_request_with_sdu(&inner.capabilities, large_sdu)?;
 
         inner.send(&request).await?;
@@ -2759,7 +2778,7 @@ impl Connection {
         payload: &[u8],
         caps: &Capabilities,
         params: &[BindParam],
-    ) -> Result<PlsqlResult> {
+    ) -> Result<(PlsqlResult, u16)> {
         if payload.len() < 3 {
             return Err(Error::Protocol("PL/SQL response too short".to_string()));
         }
@@ -2773,6 +2792,7 @@ impl Connection {
         let mut _out_indices: Vec<usize> = Vec::new();
         let mut row_count: u64 = 0;
         let mut cursor_id: Option<u16> = None;
+        let mut statement_cursor_id: u16 = 0;
         let mut end_of_response = false;
         let mut implicit_results = ImplicitResults::new();
 
@@ -2837,8 +2857,9 @@ impl Connection {
 
                 // Error (4) - completion or error
                 x if x == MessageType::Error as u8 => {
-                    let (error_code, error_msg, _cid, rc) = self.parse_error_info_with_rowcount(&mut buf, caps.ttc_field_version)?;
+                    let (error_code, error_msg, cid, rc) = self.parse_error_info_with_rowcount(&mut buf, caps.ttc_field_version)?;
                     row_count = rc;
+                    statement_cursor_id = cid;
                     if error_code != 0 {
                         return Err(Error::OracleError {
                             code: error_code,
@@ -2874,12 +2895,15 @@ impl Connection {
 
         // If no IoVector was received, all params might be IN-only
         // In that case, out_values should be empty
-        Ok(PlsqlResult {
-            out_values,
-            rows_affected: row_count,
-            cursor_id,
-            implicit_results,
-        })
+        Ok((
+            PlsqlResult {
+                out_values,
+                rows_affected: row_count,
+                cursor_id,
+                implicit_results,
+            },
+            statement_cursor_id,
+        ))
     }
 
     /// Parse implicit result sets from DBMS_SQL.RETURN_RESULT
@@ -4059,11 +4083,11 @@ impl Connection {
     /// This should be called when recycling a connection in a pool to ensure
     /// that any stale cursor state is cleared. This is useful after errors
     /// or when the connection state may be inconsistent.
+    ///
+    /// The cached cursors are closed on the server with the next request.
     pub async fn clear_statement_cache(&self) {
         let mut inner = self.inner.lock().await;
-        if let Some(ref mut cache) = inner.statement_cache {
-            cache.clear();
-        }
+        inner.statement_cache.clear();
     }
 
     /// Read data from a LOB (CLOB or BLOB)

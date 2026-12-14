@@ -113,7 +113,7 @@ impl ExecuteOptions {
 }
 
 /// Metadata for a bind parameter (used for OUT params where we need explicit size)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindMetadata {
     /// Oracle type for the parameter
     pub oracle_type: OracleType,
@@ -141,6 +141,10 @@ pub struct ExecuteMessage<'a> {
     /// Optional explicit bind metadata (for PL/SQL OUT params)
     /// When present, overrides inferred types/sizes from values
     bind_metadata: Option<Vec<BindMetadata>>,
+    /// Server cursors to close with a piggyback ahead of this message
+    cursors_to_close: Vec<u16>,
+    /// Sequence number of the close-cursors piggyback
+    close_cursors_sequence_number: u8,
 }
 
 impl<'a> ExecuteMessage<'a> {
@@ -173,7 +177,18 @@ impl<'a> ExecuteMessage<'a> {
             sequence_number: 1,
             skip_row_data: false,
             bind_metadata: None,
+            cursors_to_close: Vec::new(),
+            close_cursors_sequence_number: 0,
         }
+    }
+
+    /// Close these server cursors with a piggyback sent ahead of the execute
+    ///
+    /// The piggyback takes its own sequence number, which must come before the
+    /// message's own one.
+    pub fn set_cursors_to_close(&mut self, cursor_ids: Vec<u16>, sequence_number: u8) {
+        self.cursors_to_close = cursor_ids;
+        self.close_cursors_sequence_number = sequence_number;
     }
 
     /// Set explicit bind metadata (for PL/SQL OUT params)
@@ -233,6 +248,15 @@ impl<'a> ExecuteMessage<'a> {
 
         // Data flags (2 bytes)
         buf.write_u16_be(0)?;
+
+        if !self.cursors_to_close.is_empty() {
+            super::write_close_cursors(
+                &mut buf,
+                &self.cursors_to_close,
+                self.close_cursors_sequence_number,
+                caps,
+            )?;
+        }
 
         match self.function_code {
             FunctionCode::Execute => self.write_execute_message(&mut buf, caps)?,
@@ -1168,6 +1192,44 @@ mod tests {
         // Check packet header
         assert!(packet.len() > PACKET_HEADER_SIZE);
         assert_eq!(packet[4], PacketType::Data as u8);
+    }
+
+    #[test]
+    fn test_close_cursors_piggyback_precedes_function() {
+        let caps = Capabilities::default();
+        let mut stmt = Statement::new("UPDATE t SET x = 1");
+        stmt.set_cursor_id(5);
+        stmt.set_executed(true);
+
+        let mut msg = ExecuteMessage::new(&stmt, ExecuteOptions::for_dml(false));
+        assert_eq!(msg.function_code(), FunctionCode::Reexecute);
+        msg.set_cursors_to_close(vec![7, 8], 3);
+        msg.set_sequence_number(4);
+        let packet = msg.build_request(&caps).unwrap();
+
+        // header, then data flags, then the piggyback
+        let body = &packet[PACKET_HEADER_SIZE + 2..];
+        assert_eq!(body[0], MessageType::Piggyback as u8);
+        assert_eq!(body[1], FunctionCode::CloseCursors as u8);
+        assert_eq!(body[2], 3);
+
+        let mut expected = WriteBuffer::new();
+        crate::messages::write_close_cursors(&mut expected, &[7, 8], 3, &caps).unwrap();
+        let piggyback = expected.freeze();
+        let function = &body[piggyback.len()..];
+        assert_eq!(&body[..piggyback.len()], &piggyback[..]);
+        assert_eq!(function[0], MessageType::Function as u8);
+        assert_eq!(function[1], FunctionCode::Reexecute as u8);
+        assert_eq!(function[2], 4);
+    }
+
+    #[test]
+    fn test_no_piggyback_without_cursors_to_close() {
+        let caps = Capabilities::default();
+        let stmt = Statement::new("SELECT 1 FROM DUAL");
+        let msg = ExecuteMessage::new(&stmt, ExecuteOptions::for_query(10));
+        let packet = msg.build_request(&caps).unwrap();
+        assert_eq!(packet[PACKET_HEADER_SIZE + 2], MessageType::Function as u8);
     }
 
     #[test]
